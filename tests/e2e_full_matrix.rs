@@ -929,8 +929,7 @@ fn e2e_dual_transport_tls_webrtc_and_iroh_bulk_transfer() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     init_crypto();
 
-    let tmp = TempDir::new("dual-transport-bulk");
-    let socket_name = format!("wlcast-e2e-dual-{}", std::process::id());
+    let tmp = TempDirGuard(make_temp_dir("e2e-dual-bulk"));
     let token = "dual-transport-token".to_string();
     let server = spawn_server(ServerConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -945,10 +944,8 @@ fn e2e_dual_transport_tls_webrtc_and_iroh_bulk_transfer() {
             key_path: None,
         }),
         mode: CaptureMode::Wayland {
-            socket_name: Some(socket_name.clone()),
-            xdg_runtime_dir: Some(tmp.0.clone()),
-            enable_xwayland: false,
-            spawn_command: None,
+            socket: None,
+            xwayland: false,
         },
         atlas_w: 640,
         atlas_h: 360,
@@ -962,24 +959,21 @@ fn e2e_dual_transport_tls_webrtc_and_iroh_bulk_transfer() {
         .iroh_ticket
         .clone()
         .expect("dual-transport server must expose iroh_ticket");
+    let socket_name = server
+        .wayland_socket
+        .clone()
+        .expect("dual-transport server must expose wayland_socket");
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
+    let socket_path = PathBuf::from(&runtime_dir).join(&socket_name);
 
-    let socket_path = tmp.0.join(&socket_name);
-    let sock_deadline = Instant::now() + Duration::from_secs(10);
-    while !socket_path.exists() && Instant::now() < sock_deadline {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(socket_path.exists(), "Wayland socket did not appear");
-
-    let (cmd_tx, cmd_rx) = mpsc::channel();
-    let join_win = spawn_wayland_color_window(
+    let (cmd_tx, join_win) = spawn_wayland_test_window(
+        socket_path,
         tmp.0.clone(),
-        socket_name,
-        tmp.0.clone(),
-        "Dual Transport Window",
+        "Dual Transport Window".into(),
+        "org.wlcast.dual".into(),
         240,
         160,
         (200, 120, 40),
-        cmd_rx,
     );
 
     // 1) Connect WebRTC + TLS + Bearer auth client.
@@ -1016,13 +1010,13 @@ fn e2e_dual_transport_tls_webrtc_and_iroh_bulk_transfer() {
     .expect("connect iroh client concurrently");
 
     // Unique transfer IDs so concurrent runs never collide in /tmp/seam-drops.
-    let base_id = ((std::process::id() as u64) << 16)
-        ^ (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+    let base_id = (std::process::id().wrapping_shl(12))
+        ^ SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .unwrap()
-            .subsec_nanos() as u64);
-    let webrtc_tid = base_id.wrapping_add(1);
-    let iroh_tid = base_id.wrapping_add(2);
+            .subsec_nanos();
+    let webrtc_tid: u32 = base_id.wrapping_add(1);
+    let iroh_tid: u32 = base_id.wrapping_add(2);
 
     struct DropDirGuard(PathBuf);
     impl Drop for DropDirGuard {
@@ -1118,7 +1112,7 @@ fn e2e_dual_transport_tls_webrtc_and_iroh_bulk_transfer() {
         "iroh QUIC client failed dual-transport bulk check (pong, frame, bulk): {iroh_ok:?}"
     );
 
-    let _ = cmd_tx.send(WlClientCmd::Exit);
+    let _ = cmd_tx.send(WlCmd::Close);
     drop(webrtc_conn);
     drop(iroh_conn);
     let _ = join_win.join();
