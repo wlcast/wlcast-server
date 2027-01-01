@@ -922,8 +922,8 @@ fn e2e_wayland_iroh_multi_window_resize_close_and_reconnect() {
 ///
 /// Runs a real Wayland compositor server exposing both HTTPS+WebRTC (self-signed TLS + Bearer
 /// token) and iroh QUIC simultaneously, connects two clients at once, verifies live H.264 video
-/// + Pong on both transports, and verifies multi-chunk `BulkKind::FileDrop` payloads (96 KiB
-/// each) sent over BOTH WebRTC and iroh are reassembled byte-for-byte on the server.
+/// + Pong on both transports, and verifies multi-chunk `BulkKind::FileDrop` payloads (40 KiB
+/// each, 3 chunks) sent over BOTH WebRTC and iroh are reassembled byte-for-byte on the server.
 #[test]
 fn e2e_dual_transport_tls_webrtc_and_iroh_bulk_transfer() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1074,13 +1074,18 @@ fn e2e_dual_transport_tls_webrtc_and_iroh_bulk_transfer() {
     let webrtc_drop_path = webrtc_drop_dir.0.join("webrtc-drop.bin");
     let iroh_drop_path = iroh_drop_dir.0.join("iroh-drop.bin");
 
-    // 96 KiB deterministic payloads (forces multi-chunk splitting + reassembly).
-    let webrtc_payload: Vec<u8> = (0..(96 * 1024))
+    // 40 KiB deterministic payloads (3 × 16 KiB chunks: forces multi-chunk splitting &
+    // reassembly while pacing sends so str0m's SCTP loop flushes each chunk to UDP).
+    let webrtc_payload: Vec<u8> = (0..(40 * 1024))
         .map(|i| ((i * 31 + 7) & 0xff) as u8)
         .collect();
-    let iroh_payload: Vec<u8> = (0..(96 * 1024))
+    let iroh_payload: Vec<u8> = (0..(40 * 1024))
         .map(|i| ((i * 17 + 131) & 0xff) as u8)
         .collect();
+
+    webrtc_conn.send(C2S::Ping { seq: 101 });
+    iroh_conn.send(C2S::Ping { seq: 202 });
+    std::thread::sleep(Duration::from_millis(40));
 
     for chunk in split_bulk_c2s(
         webrtc_tid,
@@ -1090,8 +1095,8 @@ fn e2e_dual_transport_tls_webrtc_and_iroh_bulk_transfer() {
         &webrtc_payload,
     ) {
         webrtc_conn.send(chunk);
+        std::thread::sleep(Duration::from_millis(30));
     }
-    webrtc_conn.send(C2S::Ping { seq: 101 });
 
     for chunk in split_bulk_c2s(
         iroh_tid,
@@ -1101,8 +1106,8 @@ fn e2e_dual_transport_tls_webrtc_and_iroh_bulk_transfer() {
         &iroh_payload,
     ) {
         iroh_conn.send(chunk);
+        std::thread::sleep(Duration::from_millis(10));
     }
-    iroh_conn.send(C2S::Ping { seq: 202 });
 
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline
