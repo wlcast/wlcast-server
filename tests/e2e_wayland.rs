@@ -1396,6 +1396,9 @@ fn e2e_tray_bridge_dbus_introspect_and_sni_properties() {
     let py_check = r#"
 import os, socket, subprocess, sys, time
 import dbus, dbus.service, dbus.mainloop.glib
+from gi.repository import GLib
+
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
 
 script = sys.argv[1]
 srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1412,9 +1415,22 @@ env = os.environ.copy()
 env["SEAM_TRAY_SERVER_ADDR"] = f"127.0.0.1:{srv_port}"
 env["SEAM_TRAY_LISTEN_ADDR"] = f"127.0.0.1:{lst_port}"
 
+class DummySniItem(dbus.service.Object):
+    def __init__(self, bus):
+        super().__init__(bus, "/StatusNotifierItem")
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
+    def GetAll(self, _iface):
+        return {
+            "Id": dbus.String("e2e-wechat"),
+            "Title": dbus.String("WeChat E2E"),
+            "IconPixmap": dbus.Array([(1, 1, dbus.ByteArray(b"\xff\x07\xc1\x60"))], signature="(iiay)"),
+        }
+
 bridge = subprocess.Popen([sys.executable, script], env=env)
 try:
     bus = dbus.SessionBus()
+    _item = DummySniItem(bus)
     watcher = None
     for _ in range(50):
         try:
@@ -1436,14 +1452,26 @@ try:
     props = dbus.Interface(watcher, "org.freedesktop.DBus.Properties")
     assert bool(props.Get("org.kde.StatusNotifierWatcher", "IsStatusNotifierHostRegistered")) is True
 
-    # Register a minimal SNI item and confirm watcher records it and emits a UDP upsert (type=1).
+    # Call RegisterStatusNotifierItem asynchronously while pumping GLib.MainLoop so
+    # DummySniItem.GetAll can answer seam-tray-bridge.py's callback without deadlocking.
+    loop = GLib.MainLoop()
+    reg_err = []
+    def on_ok():
+        loop.quit()
+    def on_err(e):
+        reg_err.append(e)
+        loop.quit()
+    GLib.timeout_add_seconds(5, lambda: (reg_err.append(TimeoutError("register timeout")), loop.quit(), False)[-1])
     iface = dbus.Interface(watcher, "org.kde.StatusNotifierWatcher")
-    iface.RegisterStatusNotifierItem("/StatusNotifierItem")
+    iface.RegisterStatusNotifierItem("/StatusNotifierItem", reply_handler=on_ok, error_handler=on_err)
+    loop.run()
+    assert not reg_err, f"RegisterStatusNotifierItem failed: {reg_err}"
+
     items = list(props.Get("org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems"))
     assert len(items) == 1, f"Expected 1 registered SNI item, got {items}"
 
     pkt, _ = srv.recvfrom(65535)
-    assert len(pkt) > 10 and pkt[0] == 1, f"Unexpected tray bridge UDP packet: len={len(pkt)}"
+    assert len(pkt) > 10 and pkt[0] == 1 and b"WeChat E2E" in pkt, f"Unexpected tray bridge UDP packet: len={len(pkt)}"
 finally:
     bridge.terminate()
     try:
