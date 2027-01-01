@@ -1598,12 +1598,14 @@ mod imp {
                 scale_y,
                 active_geometry,
             );
+            let mut popup_alpha_origin = (0i32, 0i32);
             if is_popup {
                 let (cw, ch, cropped, alpha_origin) =
                     crop_rgba_alpha_shadow_margin(rgba, w, h, scale_x, scale_y);
                 w = cw;
                 h = ch;
                 rgba = cropped;
+                popup_alpha_origin = alpha_origin;
                 geom_origin = (
                     geom_origin.0.saturating_add(alpha_origin.0),
                     geom_origin.1.saturating_add(alpha_origin.1),
@@ -1675,8 +1677,8 @@ mod imp {
                             win_id,
                             kind: WindowKind::Popup,
                             parent_id: *parent_win_id,
-                            rel_x: rel_x.saturating_add(geom_origin.0),
-                            rel_y: rel_y.saturating_add(geom_origin.1),
+                            rel_x: rel_x.saturating_add(popup_alpha_origin.0),
+                            rel_y: rel_y.saturating_add(popup_alpha_origin.1),
                             w,
                             h,
                             scale: effective_scale,
