@@ -524,9 +524,9 @@ fn e2e_x11_xvfb_window_pixels_icon_input_and_close() {
                     target_win_id = Some(meta.win_id);
                 }
             }
-            Ok(ClientEvent::Control(S2C::WindowUpdate { win_id, patch })) => {
+            Ok(ClientEvent::Control(S2C::WindowUpdate(patch))) => {
                 if patch.title.as_deref() == Some("X11 E2E Window") {
-                    target_win_id = Some(win_id);
+                    target_win_id = Some(patch.win_id);
                 }
             }
             Ok(ClientEvent::Control(S2C::WindowIcon {
@@ -746,11 +746,11 @@ fn e2e_wayland_iroh_multi_window_resize_close_and_reconnect() {
                     win_b = Some(meta.win_id);
                 }
             }
-            Ok(ClientEvent::Control(S2C::WindowUpdate { win_id, patch })) => {
+            Ok(ClientEvent::Control(S2C::WindowUpdate(patch))) => {
                 if patch.title.as_deref() == Some("Wayland Red") {
-                    win_a = Some(win_id);
+                    win_a = Some(patch.win_id);
                 } else if patch.title.as_deref() == Some("Wayland Blue") {
-                    win_b = Some(win_id);
+                    win_b = Some(patch.win_id);
                 }
             }
             Ok(ClientEvent::Control(S2C::AtlasLayout { epoch, slots, .. })) => {
