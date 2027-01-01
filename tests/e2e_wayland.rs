@@ -207,15 +207,20 @@ delegate_noop!(WlTestState: ignore wl_shm::WlShm);
 delegate_noop!(WlTestState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(WlTestState: ignore wl_buffer::WlBuffer);
 
-fn create_solid_shm_buffer(
+fn create_solid_shm_buffer<S>(
     shm: &wl_shm::WlShm,
-    qh: &QueueHandle<WlTestState>,
+    qh: &QueueHandle<S>,
     tmp_dir: &Path,
     seq: u32,
     w: i32,
     h: i32,
     rgb: (u8, u8, u8),
-) -> (wl_shm_pool::WlShmPool, wl_buffer::WlBuffer) {
+) -> (wl_shm_pool::WlShmPool, wl_buffer::WlBuffer)
+where
+    S: wayland_client::Dispatch<wl_shm_pool::WlShmPool, ()>
+        + wayland_client::Dispatch<wl_buffer::WlBuffer, ()>
+        + 'static,
+{
     let stride = w * 4;
     let byte_len = (stride * h) as usize;
     let path = tmp_dir.join(format!("shm-{seq}.bin"));
@@ -2283,6 +2288,295 @@ fn e2e_wayland_ime_v3_burst_input_and_shadow_click_offset() {
         buttons.lock().unwrap().iter().any(|&(b, s)| b == 0x111 && s == 1),
         "final BTN_RIGHT click after 120-packet burst was lost"
     );
+
+    wl_stop.store(true, Ordering::SeqCst);
+    let _ = wl_thread.join();
+    client.shutdown();
+    server.stop();
+}
+
+/// Real Wayland E2E regression test for close-to-tray + systray restore:
+/// 1) Client sends `C2S::WindowClose` -> app receives `xdg_toplevel.close` and
+///    unmaps its surface with `wl_surface.attach(None)` (keeping the same `xdg_surface`).
+/// 2) Server emits `S2C::WindowDestroy` and resets `initial_configured`.
+/// 3) App restores the same `xdg_surface` (as Qt/WeChat does on SNI `Activate(0, 0)`)
+///    by performing a spec-compliant bufferless `surface.commit()` and waiting for a
+///    fresh `xdg_surface.configure` before re-attaching a buffer.
+/// 4) Server sends the fresh configure, maps the buffer, and emits a new
+///    `S2C::WindowCreate` + `S2C::AtlasLayout` to the client.
+#[test]
+fn e2e_wayland_close_to_tray_unmap_and_remap_configure() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wayland_client::protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface};
+    use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle};
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+    let tmp = TempDir::new("e2e-close-to-tray-remap");
+    let socket_path = tmp.path.join("wl-close-remap.sock");
+    let server = ServerGuard::spawn(&socket_path, false, 1024, 768);
+
+    let wl_stop = Arc::new(AtomicBool::new(false));
+    let wl_stop_c = wl_stop.clone();
+    let trigger_remap = Arc::new(AtomicBool::new(false));
+    let trigger_remap_c = trigger_remap.clone();
+    let got_close = Arc::new(AtomicBool::new(false));
+    let got_close_c = got_close.clone();
+    let remap_configured = Arc::new(AtomicBool::new(false));
+    let remap_configured_c = remap_configured.clone();
+    let wl_tmp = tmp.path.clone();
+
+    struct TrayRemapState {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        wm_base: Option<xdg_wm_base::XdgWmBase>,
+        configure_count: u32,
+        got_close: Arc<AtomicBool>,
+    }
+    impl Dispatch<wl_registry::WlRegistry, ()> for TrayRemapState {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(reg.bind(name, version.min(4), qh, ()));
+                    }
+                    "wl_shm" => {
+                        state.shm = Some(reg.bind(name, version.min(1), qh, ()));
+                    }
+                    "xdg_wm_base" => {
+                        state.wm_base = Some(reg.bind(name, version.min(2), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for TrayRemapState {
+        fn event(
+            _: &mut Self,
+            wm: &xdg_wm_base::XdgWmBase,
+            event: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for TrayRemapState {
+        fn event(
+            state: &mut Self,
+            xs: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                xs.ack_configure(serial);
+                state.configure_count += 1;
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for TrayRemapState {
+        fn event(
+            state: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            event: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_toplevel::Event::Close = event {
+                state.got_close.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    delegate_noop!(TrayRemapState: ignore wl_compositor::WlCompositor);
+    delegate_noop!(TrayRemapState: ignore wl_surface::WlSurface);
+    delegate_noop!(TrayRemapState: ignore wl_shm::WlShm);
+    delegate_noop!(TrayRemapState: ignore wl_shm_pool::WlShmPool);
+    delegate_noop!(TrayRemapState: ignore wl_buffer::WlBuffer);
+
+    let wl_thread = std::thread::Builder::new()
+        .name("e2e-wl-close-remap".into())
+        .spawn(move || {
+            let stream = UnixStream::connect(&socket_path).expect("connect wayland socket");
+            let conn = Connection::from_socket(stream).expect("wayland Connection::from_socket");
+            let display = conn.display();
+            let mut event_queue = conn.new_event_queue();
+            let qh = event_queue.handle();
+            let _registry = display.get_registry(&qh, ());
+
+            let mut state = TrayRemapState {
+                compositor: None,
+                shm: None,
+                wm_base: None,
+                configure_count: 0,
+                got_close: got_close_c,
+            };
+            event_queue.roundtrip(&mut state).expect("registry roundtrip");
+            let compositor = state.compositor.clone().expect("wl_compositor");
+            let shm = state.shm.clone().expect("wl_shm");
+            let wm_base = state.wm_base.clone().expect("xdg_wm_base");
+
+            let surface = compositor.create_surface(&qh, ());
+            let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+            let toplevel = xdg_surface.get_toplevel(&qh, ());
+            toplevel.set_title("WeChat Tray Restore".into());
+            surface.commit();
+
+            let cfg_deadline = Instant::now() + Duration::from_secs(5);
+            while state.configure_count == 0 && Instant::now() < cfg_deadline {
+                event_queue.roundtrip(&mut state).expect("initial configure");
+            }
+            assert!(state.configure_count >= 1, "initial xdg_surface.configure never arrived");
+
+            let _buf1 = create_solid_shm_buffer(&shm, &qh, &wl_tmp, 1, 280, 200, (30, 180, 90));
+            surface.attach(Some(&_buf1.1), 0, 0);
+            surface.damage_buffer(0, 0, 280, 200);
+            surface.commit();
+            let _ = conn.flush();
+
+            let mut unmapped = false;
+            let mut remapped = false;
+            let mut _buf2 = None;
+
+            while !wl_stop_c.load(Ordering::SeqCst) {
+                let _ = event_queue.dispatch_pending(&mut state);
+
+                if !unmapped && state.got_close.load(Ordering::SeqCst) {
+                    // Close-to-tray: unmap by attaching null buffer while keeping xdg_surface/xdg_toplevel.
+                    surface.attach(None, 0, 0);
+                    surface.commit();
+                    let _ = conn.flush();
+                    unmapped = true;
+                }
+
+                if unmapped && !remapped && trigger_remap_c.load(Ordering::SeqCst) {
+                    // Systray restore: perform spec-compliant bufferless commit and wait for fresh configure.
+                    let before_cfg = state.configure_count;
+                    surface.commit();
+                    let _ = conn.flush();
+                    let remap_cfg_deadline = Instant::now() + Duration::from_secs(5);
+                    while state.configure_count == before_cfg && Instant::now() < remap_cfg_deadline {
+                        let _ = event_queue.roundtrip(&mut state);
+                    }
+                    if state.configure_count > before_cfg {
+                        remap_configured_c.store(true, Ordering::SeqCst);
+                        let b2 = create_solid_shm_buffer(&shm, &qh, &wl_tmp, 2, 280, 200, (80, 120, 240));
+                        surface.attach(Some(&b2.1), 0, 0);
+                        surface.damage_buffer(0, 0, 280, 200);
+                        surface.commit();
+                        let _ = conn.flush();
+                        _buf2 = Some(b2);
+                    }
+                    remapped = true;
+                }
+
+                let _ = conn.flush();
+                if let Some(guard) = conn.prepare_read() {
+                    let mut pfd = libc::pollfd {
+                        fd: guard.connection_fd().as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
+                    if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                        let _ = guard.read();
+                    }
+                }
+                let _ = event_queue.dispatch_pending(&mut state);
+            }
+
+            toplevel.destroy();
+            xdg_surface.destroy();
+            surface.destroy();
+            let _ = conn.flush();
+        })
+        .expect("spawn close-to-tray wl client");
+
+    let client = ClientConnection::connect(server.addr, "127.0.0.1".parse().unwrap(), None)
+        .expect("client connect");
+
+    // 1) Wait for initial WindowCreate.
+    let mut initial_win_id = None;
+    let d1 = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < d1 && initial_win_id.is_none() {
+        if let Ok(ClientEvent::Control(S2C::WindowCreate(meta))) =
+            client.events.recv_timeout(Duration::from_millis(100))
+        {
+            if meta.title == "WeChat Tray Restore" {
+                initial_win_id = Some(meta.win_id);
+            }
+        }
+    }
+    let win_id = initial_win_id.expect("initial WindowCreate did not arrive");
+
+    // 2) Send C2S::WindowClose and wait for S2C::WindowDestroy after null-buffer unmap.
+    let mut destroyed = false;
+    let d2 = Instant::now() + Duration::from_secs(10);
+    let mut last_close_send = Instant::now() - Duration::from_secs(1);
+    while Instant::now() < d2 && !destroyed {
+        if !got_close.load(Ordering::SeqCst)
+            && last_close_send.elapsed() >= Duration::from_millis(150)
+        {
+            last_close_send = Instant::now();
+            client.send_reliable(C2S::WindowClose { win_id });
+        }
+        if let Ok(ClientEvent::Control(S2C::WindowDestroy { win_id: wid })) =
+            client.events.recv_timeout(Duration::from_millis(50))
+        {
+            if wid == win_id {
+                destroyed = true;
+            }
+        }
+    }
+    assert!(got_close.load(Ordering::SeqCst), "xdg_toplevel.close was not delivered");
+    assert!(destroyed, "S2C::WindowDestroy did not arrive after null-buffer unmap");
+
+    // 3) Trigger systray restore on the same xdg_surface and verify fresh configure + WindowCreate.
+    trigger_remap.store(true, Ordering::SeqCst);
+    let mut recreated = false;
+    let mut remap_slot = false;
+    let d3 = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < d3 && !(recreated && remap_slot) {
+        match client.events.recv_timeout(Duration::from_millis(100)) {
+            Ok(ClientEvent::Control(S2C::WindowCreate(meta))) => {
+                if meta.win_id == win_id && meta.title == "WeChat Tray Restore" {
+                    recreated = true;
+                }
+            }
+            Ok(ClientEvent::Control(S2C::AtlasLayout { slots, .. })) => {
+                if recreated && slots.iter().any(|s| s.win_id == win_id && s.w == 280 && s.h == 200) {
+                    remap_slot = true;
+                }
+            }
+            Ok(ClientEvent::Disconnected) => panic!("client disconnected during tray restore"),
+            _ => {}
+        }
+    }
+    assert!(
+        remap_configured.load(Ordering::SeqCst),
+        "compositor did not send fresh xdg_surface.configure after null-buffer unmap + remap commit"
+    );
+    assert!(recreated, "S2C::WindowCreate did not arrive after systray remap");
+    assert!(remap_slot, "AtlasLayout slot did not arrive after systray remap");
 
     wl_stop.store(true, Ordering::SeqCst);
     let _ = wl_thread.join();
