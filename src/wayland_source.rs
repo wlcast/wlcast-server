@@ -1613,7 +1613,7 @@ mod imp {
                 .xdg_surfaces
                 .get(&xdg_id)
                 .is_some_and(|xs| matches!(xs.role, XdgRole::Popup { .. }));
-            let (w, h, rgba, geom_origin) = crop_rgba_to_window_geometry(
+            let (geom_w, geom_h, rgba, geom_origin) = crop_rgba_to_window_geometry(
                 raw_rgba,
                 raw_w,
                 raw_h,
@@ -1622,7 +1622,7 @@ mod imp {
                 active_geometry,
             );
             let (w, h, rgba, alpha_origin) =
-                crop_rgba_alpha_shadow_margin(rgba, w, h, scale_x, scale_y);
+                crop_rgba_alpha_shadow_margin(rgba, geom_w, geom_h, scale_x, scale_y);
             let popup_alpha_origin = if is_popup { alpha_origin } else { (0, 0) };
             let geom_origin = (
                 geom_origin.0.saturating_add(alpha_origin.0),
@@ -1645,10 +1645,10 @@ mod imp {
                         decoration_mode,
                         ..
                     } => {
-                        *last_w = ((w as f32) / scale_x)
+                        *last_w = ((geom_w as f32) / scale_x)
                             .round()
                             .clamp(1.0, u16::MAX as f32) as u16;
-                        *last_h = ((h as f32) / scale_y)
+                        *last_h = ((geom_h as f32) / scale_y)
                             .round()
                             .clamp(1.0, u16::MAX as f32) as u16;
                         let decorated = toplevel_is_decorated(*decoration_mode);
