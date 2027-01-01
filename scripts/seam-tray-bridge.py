@@ -315,7 +315,7 @@ class SeamTrayWatcher(dbus.service.Object):
                 self._watched_menus.add(mp)
                 for sig in ("LayoutUpdated", "ItemsPropertiesUpdated"):
                     self._bus.add_signal_receiver(
-                        lambda *_a, k=key: self._push_menu(k),
+                        lambda *_a, k=key: self._push_menu(k, call_about_to_show=False),
                         signal_name=sig,
                         dbus_interface=DBUSMENU_IFACE,
                         bus_name=bus_name,
@@ -323,7 +323,7 @@ class SeamTrayWatcher(dbus.service.Object):
                     )
             self._push_menu(key)
 
-    def _push_menu(self, key):
+    def _push_menu(self, key, call_about_to_show: bool = True):
         mp = self._menu_paths.get(key)
         if not mp:
             return
@@ -331,10 +331,11 @@ class SeamTrayWatcher(dbus.service.Object):
         try:
             proxy = self._bus.get_object(bus_name, menu_path)
             menu_iface = dbus.Interface(proxy, DBUSMENU_IFACE)
-            try:
-                menu_iface.AboutToShow(dbus.Int32(0))
-            except Exception:
-                pass
+            if call_about_to_show:
+                try:
+                    menu_iface.AboutToShow(dbus.Int32(0))
+                except Exception:
+                    pass
             _rev, layout = menu_iface.GetLayout(
                 dbus.Int32(0),
                 dbus.Int32(-1),

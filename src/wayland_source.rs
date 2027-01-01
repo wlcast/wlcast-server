@@ -862,6 +862,83 @@ mod imp {
         (cw as u16, ch as u16, out, (origin_x, origin_y))
     }
 
+    /// Trim outer transparent / soft drop-shadow borders (`alpha < 128`) from an ARGB
+    /// popup surface that did not exclude its shadow via `xdg_surface.set_window_geometry`.
+    /// Prevents opaque H.264 atlas frames from rendering transparent shadow margins as thick
+    /// solid-black borders around context menus.
+    fn crop_rgba_alpha_shadow_margin(
+        rgba: Vec<u8>,
+        buf_w: u16,
+        buf_h: u16,
+        scale_x: f32,
+        scale_y: f32,
+    ) -> (u16, u16, Vec<u8>, (i32, i32)) {
+        const ALPHA_THRESHOLD: u8 = 128;
+        let bw = buf_w as usize;
+        let bh = buf_h as usize;
+        if bw == 0 || bh == 0 || rgba.len() < bw * bh * 4 {
+            return (buf_w, buf_h, rgba, (0, 0));
+        }
+        let mut min_x = bw;
+        let mut min_y = bh;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        let mut found = false;
+        for y in 0..bh {
+            let row_off = y * bw * 4;
+            for x in 0..bw {
+                if rgba[row_off + x * 4 + 3] >= ALPHA_THRESHOLD {
+                    if !found {
+                        min_x = x;
+                        max_x = x;
+                        min_y = y;
+                        max_y = y;
+                        found = true;
+                    } else {
+                        if x < min_x {
+                            min_x = x;
+                        }
+                        if x > max_x {
+                            max_x = x;
+                        }
+                        if y < min_y {
+                            min_y = y;
+                        }
+                        if y > max_y {
+                            max_y = y;
+                        }
+                    }
+                }
+            }
+        }
+        if !found || (min_x == 0 && min_y == 0 && max_x + 1 == bw && max_y + 1 == bh) {
+            return (buf_w, buf_h, rgba, (0, 0));
+        }
+        let cw = max_x - min_x + 1;
+        let ch = max_y - min_y + 1;
+        let src_stride = bw * 4;
+        let dst_stride = cw * 4;
+        let mut out = vec![0u8; dst_stride * ch];
+        for row in 0..ch {
+            let src_off = (min_y + row) * src_stride + min_x * 4;
+            let dst_off = row * dst_stride;
+            out[dst_off..dst_off + dst_stride].copy_from_slice(&rgba[src_off..src_off + dst_stride]);
+        }
+        let sx = if scale_x.is_finite() && scale_x > 0.0 {
+            scale_x
+        } else {
+            1.0
+        };
+        let sy = if scale_y.is_finite() && scale_y > 0.0 {
+            scale_y
+        } else {
+            1.0
+        };
+        let origin_x = ((min_x as f32) / sx).round() as i32;
+        let origin_y = ((min_y as f32) / sy).round() as i32;
+        (cw as u16, ch as u16, out, (origin_x, origin_y))
+    }
+
     struct CompositorState {
         start_time: Instant,
         next_win_id: u32,
@@ -1509,7 +1586,11 @@ mod imp {
                     (s, s, s)
                 }
             };
-            let (w, h, rgba, geom_origin) = crop_rgba_to_window_geometry(
+            let is_popup = self
+                .xdg_surfaces
+                .get(&xdg_id)
+                .is_some_and(|xs| matches!(xs.role, XdgRole::Popup { .. }));
+            let (mut w, mut h, mut rgba, mut geom_origin) = crop_rgba_to_window_geometry(
                 raw_rgba,
                 raw_w,
                 raw_h,
@@ -1517,6 +1598,17 @@ mod imp {
                 scale_y,
                 active_geometry,
             );
+            if is_popup {
+                let (cw, ch, cropped, alpha_origin) =
+                    crop_rgba_alpha_shadow_margin(rgba, w, h, scale_x, scale_y);
+                w = cw;
+                h = ch;
+                rgba = cropped;
+                geom_origin = (
+                    geom_origin.0.saturating_add(alpha_origin.0),
+                    geom_origin.1.saturating_add(alpha_origin.1),
+                );
+            }
             if let Some(xs) = self.xdg_surfaces.get_mut(&xdg_id) {
                 xs.effective_geom_origin = geom_origin;
             }
@@ -1583,8 +1675,8 @@ mod imp {
                             win_id,
                             kind: WindowKind::Popup,
                             parent_id: *parent_win_id,
-                            rel_x: *rel_x,
-                            rel_y: *rel_y,
+                            rel_x: rel_x.saturating_add(geom_origin.0),
+                            rel_y: rel_y.saturating_add(geom_origin.1),
                             w,
                             h,
                             scale: effective_scale,
@@ -2566,11 +2658,20 @@ mod imp {
                     let Some(surf) = self.surface_for_win(wid) else {
                         return;
                     };
+                    let mut delivered = false;
                     for ti in self.text_inputs.values() {
                         if ti.enabled && ti.resource.client() == surf.client() {
                             ti.resource.commit_string(Some(text.clone()));
                             ti.resource.done(ti.serial);
+                            delivered = true;
                         }
+                    }
+                    if !delivered {
+                        tracing::debug!(
+                            "C2S::ImeCommit ({} bytes) for win={wid}: no enabled zwp_text_input_v3 (registered={})",
+                            text.len(),
+                            self.text_inputs.len()
+                        );
                     }
                 }
                 C2S::ClipboardUpdate { text } => {
@@ -5211,6 +5312,36 @@ xkb_symbols "(unnamed)" {
             let (cw4, ch4, out4, origin4) =
                 crop_rgba_to_window_geometry(rgba, 6, 4, 1.0, 1.0, None);
             assert_eq!((cw4, ch4, origin4, out4.len()), (6, 4, (0, 0), 6 * 4 * 4));
+        }
+
+        #[test]
+        fn crop_rgba_alpha_shadow_margin_strips_transparent_popup_border() {
+            // 8x6 buffer with a 4x2 opaque menu body at x=[2..6), y=[2..4) surrounded by
+            // transparent (a=0) and soft drop-shadow (a=40) margins.
+            let mut rgba = vec![0u8; 8 * 6 * 4];
+            for y in 1..5 {
+                for x in 1..7 {
+                    let off = (y * 8 + x) * 4;
+                    rgba[off..off + 4].copy_from_slice(&[0, 0, 0, 40]);
+                }
+            }
+            for y in 2..4 {
+                for x in 2..6 {
+                    let off = (y * 8 + x) * 4;
+                    rgba[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+            let (cw, ch, out, origin) =
+                crop_rgba_alpha_shadow_margin(rgba, 8, 6, 2.0, 2.0);
+            assert_eq!((cw, ch, origin), (4, 2, (1, 1)));
+            assert_eq!(out.len(), 4 * 2 * 4);
+            assert_eq!(&out[0..4], &[255, 255, 255, 255]);
+
+            // Fully opaque buffer is a zero-copy pass-through.
+            let opaque = vec![255u8; 4 * 3 * 4];
+            let (ow, oh, oout, oorigin) =
+                crop_rgba_alpha_shadow_margin(opaque, 4, 3, 1.0, 1.0);
+            assert_eq!((ow, oh, oorigin, oout.len()), (4, 3, (0, 0), 4 * 3 * 4));
         }
 
         #[test]
