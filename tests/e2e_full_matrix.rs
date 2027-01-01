@@ -571,6 +571,8 @@ fn e2e_x11_xvfb_window_pixels_icon_input_and_close() {
     );
 
     // Inject pointer move + left click + key press and verify the X11 app receives them.
+    // Give PointerMove (unreliable DC) and WindowFocus a brief beat to warp the X11 pointer
+    // inside the window before clicking.
     conn.send(C2S::WindowFocus {
         win_id,
         focused: true,
@@ -580,41 +582,53 @@ fn e2e_x11_xvfb_window_pixels_icon_input_and_close() {
         x: 100.0,
         y: 80.0,
     });
-    conn.send(C2S::PointerButton {
-        win_id,
-        button: 1, // Seam convention: 1 = left mouse button
-        pressed: true,
-    });
-    conn.send(C2S::PointerButton {
-        win_id,
-        button: 1,
-        pressed: false,
-    });
-    // Send evdev KEY_A (30) press & release.
-    conn.send(C2S::KeyEvent {
-        keycode: 30,
-        pressed: true,
-        modifiers: 0,
-    });
-    conn.send(C2S::KeyEvent {
-        keycode: 30,
-        pressed: false,
-        modifiers: 0,
-    });
+    std::thread::sleep(Duration::from_millis(150));
 
     let input_deadline = Instant::now() + Duration::from_secs(8);
+    let mut last_send = Instant::now() - Duration::from_secs(1);
     while Instant::now() < input_deadline
         && !(saw_button_press.load(Ordering::SeqCst) && saw_key_press.load(Ordering::SeqCst))
     {
+        if last_send.elapsed() >= Duration::from_millis(500) {
+            conn.send(C2S::PointerMove {
+                win_id,
+                x: 100.0,
+                y: 80.0,
+            });
+            conn.send(C2S::PointerButton {
+                win_id,
+                button: 1, // Seam convention: 1 = left mouse button
+                pressed: true,
+            });
+            conn.send(C2S::PointerButton {
+                win_id,
+                button: 1,
+                pressed: false,
+            });
+            // Send evdev KEY_A (30) press & release.
+            conn.send(C2S::KeyEvent {
+                keycode: 30,
+                pressed: true,
+                modifiers: 0,
+            });
+            conn.send(C2S::KeyEvent {
+                keycode: 30,
+                pressed: false,
+                modifiers: 0,
+            });
+            last_send = Instant::now();
+        }
         let _ = conn.events.recv_timeout(Duration::from_millis(50));
     }
+    let got_btn = saw_button_press.load(Ordering::SeqCst);
+    let got_key = saw_key_press.load(Ordering::SeqCst);
     assert!(
-        saw_button_press.load(Ordering::SeqCst),
-        "X11 window did not receive injected ButtonPress"
+        got_btn,
+        "X11 window did not receive injected ButtonPress (got_key={got_key})"
     );
     assert!(
-        saw_key_press.load(Ordering::SeqCst),
-        "X11 window did not receive injected KeyPress"
+        got_key,
+        "X11 window did not receive injected KeyPress (got_btn={got_btn})"
     );
 
     // Close the X11 window and verify WindowDestroy arrives on the client.
