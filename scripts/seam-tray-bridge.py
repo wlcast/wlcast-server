@@ -7,6 +7,7 @@ datagrams to seam-server on 127.0.0.1:58190. Listens on 127.0.0.1:58191 for:
   - `sync`                     -> re-emit all currently registered items
   - `activate\\t<id>\\t<x>\\t<y>` -> call org.kde.StatusNotifierItem.Activate(x, y)
 """
+import os
 import socket
 import struct
 import sys
@@ -22,8 +23,20 @@ SNI_IFACE = "org.kde.StatusNotifierItem"
 DBUSMENU_IFACE = "com.canonical.dbusmenu"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
 
-UDP_SERVER = ("127.0.0.1", 58190)
-UDP_LISTEN = ("127.0.0.1", 58191)
+
+def _parse_addr(env_name: str, default_host: str, default_port: int):
+    raw = os.environ.get(env_name, "").strip()
+    if raw and ":" in raw:
+        host, port_str = raw.rsplit(":", 1)
+        try:
+            return (host, int(port_str))
+        except ValueError:
+            pass
+    return (default_host, default_port)
+
+
+UDP_SERVER = _parse_addr("SEAM_TRAY_SERVER_ADDR", "127.0.0.1", 58190)
+UDP_LISTEN = _parse_addr("SEAM_TRAY_LISTEN_ADDR", "127.0.0.1", 58191)
 
 
 def clean_dbusmenu_label(raw: str) -> str:
@@ -196,6 +209,25 @@ class SeamTrayWatcher(dbus.service.Object):
     @dbus.service.method(WATCHER_BUS, in_signature="s")
     def RegisterStatusNotifierHost(self, _service):
         pass
+
+    @dbus.service.method(
+        "org.freedesktop.DBus.Introspectable",
+        in_signature="",
+        out_signature="s",
+        path_keyword="object_path",
+        connection_keyword="connection",
+    )
+    def Introspect(self, object_path, connection):
+        xml = super().Introspect(object_path, connection)
+        props_xml = (
+            '    <property name="RegisteredStatusNotifierItems" type="as" access="read"/>\n'
+            '    <property name="IsStatusNotifierHostRegistered" type="b" access="read"/>\n'
+            '    <property name="ProtocolVersion" type="i" access="read"/>\n'
+        )
+        marker = f'<interface name="{WATCHER_BUS}">'
+        if marker in xml and "IsStatusNotifierHostRegistered" not in xml:
+            xml = xml.replace(marker, f"{marker}\n{props_xml}", 1)
+        return xml
 
     @dbus.service.method(PROPS_IFACE, in_signature="ss", out_signature="v")
     def Get(self, iface, prop):
