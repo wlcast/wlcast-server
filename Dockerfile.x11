@@ -1,0 +1,25 @@
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN sed -i 's|http://deb.debian.org|http://mirrors.ustc.edu.cn|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      xvfb \
+      x11-apps \
+      xterm \
+      ffmpeg \
+      xclip \
+      xdotool \
+      python3 \
+      python3-tk \
+      fonts-dejavu-core \
+      fonts-wqy-microhei \
+      ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY seam-server /usr/local/bin/seam-server
+COPY entrypoint-x11.sh /usr/local/bin/entrypoint-x11.sh
+COPY demo-workbench.py /usr/local/bin/demo-workbench.py
+RUN chmod 755 /usr/local/bin/seam-server /usr/local/bin/entrypoint-x11.sh /usr/local/bin/demo-workbench.py
+
+EXPOSE 58180/tcp
+ENTRYPOINT ["/bin/bash", "/usr/local/bin/entrypoint-x11.sh"]

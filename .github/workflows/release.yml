@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (defaults to v0.1.0-dev)'
+        required: false
+        default: 'v0.1.0-dev'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config cmake nasm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: |
+          cargo build --release --bin wlcast-server
+          mkdir -p dist
+          cp target/release/wlcast-server dist/wlcast-server-linux-x86_64
+          strip dist/wlcast-server-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          LC_ALL=C sha256sum wlcast-server* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          COMMIT_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v0.1.0-dev"
+          fi
+
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+          IS_PRERELEASE=false
+          case "$TAG" in
+            *-*) IS_PRERELEASE=true ;;
+          esac
+
+          {
+            echo "Automated build from \`$SHORT_SHA\` (\`$COMMIT_SHA\`)."
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } > /tmp/release-notes.md
+
+          if [ "$TAG" = "v0.1.0-dev" ]; then
+            if gh api "repos/$REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/$REPO/git/refs/tags/$TAG" \
+                -f sha="$COMMIT_SHA" -F force=true >/dev/null
+            else
+              gh api -X POST "repos/$REPO/git/refs" \
+                -f ref="refs/tags/$TAG" -f sha="$COMMIT_SHA" >/dev/null
+            fi
+          fi
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+            if [ "$TAG" = "v0.1.0-dev" ]; then
+              gh release edit "$TAG" --repo "$REPO" \
+                --title "wlcast-server $TAG" \
+                --prerelease \
+                --notes-file /tmp/release-notes.md
+            fi
+          else
+            EXTRA_ARGS=()
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            if [ "$TAG" = "v0.1.0-dev" ]; then
+              gh release create "$TAG" dist/* --repo "$REPO" \
+                --target "$COMMIT_SHA" \
+                --title "wlcast-server $TAG" \
+                --notes-file /tmp/release-notes.md \
+                "${EXTRA_ARGS[@]}"
+            else
+              gh release create "$TAG" dist/* --repo "$REPO" \
+                --target "$COMMIT_SHA" \
+                --title "wlcast-server $TAG" \
+                --generate-notes \
+                --notes-file /tmp/release-notes.md \
+                "${EXTRA_ARGS[@]}"
+            fi
+          fi

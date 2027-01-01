@@ -1,0 +1,36 @@
+[package]
+name = "wlcast-server"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Linux Wayland/XWayland/X11 multi-window streaming server for wlcast (WebRTC & iroh QUIC)"
+
+[dependencies]
+wlcast-proto = { git = "https://github.com/wlcast/wlcast.git", branch = "main" }
+wlcast-atlas = { git = "https://github.com/wlcast/wlcast.git", branch = "main" }
+wlcast-transport = { git = "https://github.com/wlcast/wlcast.git", branch = "main" }
+str0m = "0.26"
+openh264 = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+x11rb = { version = "0.13", features = ["composite", "damage", "xtest"] }
+png = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-server = "0.31"
+wayland-protocols = { version = "0.32", features = ["server", "staging", "unstable"] }
+libc = "0.2"
+
+[dev-dependencies]
+wlcast-core = { git = "https://github.com/wlcast/wlcast.git", branch = "main" }
+wlcast-ffi = { git = "https://github.com/wlcast/wlcast.git", branch = "main" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+x11rb = { version = "0.13", features = ["composite", "damage", "xtest", "xkb"] }
+libc = "0.2"

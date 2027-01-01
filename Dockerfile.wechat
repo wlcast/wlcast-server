@@ -1,0 +1,24 @@
+# Isolated Seam + official Linux WeChat 4.x container (uses local wechat-agent-linux-xpra base).
+# Never touches any other WeChat container or data directory; uses its own /data volume.
+FROM wechat-agent-linux-xpra:latest
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      pulseaudio \
+      python3-dbus \
+      python3-gi \
+      libnotify-bin \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY seam-server /usr/local/bin/seam-server
+COPY seam-notify-bridge.py /usr/local/bin/seam-notify-bridge.py
+COPY entrypoint-wechat.sh /usr/local/bin/entrypoint-wechat.sh
+RUN chmod 755 /usr/local/bin/seam-server /usr/local/bin/seam-notify-bridge.py /usr/local/bin/entrypoint-wechat.sh
+
+USER wechat
+ENV DISPLAY=:77
+ENV XDG_RUNTIME_DIR=/tmp/seam-runtime
+ENV QT_QPA_PLATFORM=xcb
+ENV SEAM_AUDIO_SOURCE=seam_sink.monitor
+EXPOSE 58180/tcp
+ENTRYPOINT ["/usr/local/bin/entrypoint-wechat.sh"]

@@ -1,0 +1,5 @@
+FROM debian:bookworm-slim
+COPY --chmod=755 seam-server /usr/local/bin/seam-server
+EXPOSE 58180/tcp
+ENTRYPOINT ["/usr/local/bin/seam-server"]
+CMD ["--listen", "0.0.0.0:58180", "--fps", "30"]

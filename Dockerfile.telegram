@@ -1,0 +1,65 @@
+FROM seam-server:m1-nvenc
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      xz-utils \
+      dbus-x11 \
+      pulseaudio \
+      python3-dbus \
+      python3-gi \
+      libnotify-bin \
+      libegl1 \
+      libgl1 \
+      libopengl0 \
+      libxkbcommon-x11-0 \
+      libxcb-icccm4 \
+      libxcb-image0 \
+      libxcb-keysyms1 \
+      libxcb-randr0 \
+      libxcb-render-util0 \
+      libxcb-shape0 \
+      libxcb-xfixes0 \
+      libxcb-cursor0 \
+      libfontconfig1 \
+      libfreetype6 \
+      libglib2.0-0 \
+      libnss3 \
+      libasound2 \
+      libgtk-3-0 \
+      libva2 \
+      libva-drm2 \
+      libva-x11-2 \
+      libvdpau1 \
+      libwayland-client0 \
+      libwayland-cursor0 \
+      libwayland-egl1 \
+      libwayland-server0 \
+      libudev1 \
+      x11-utils \
+      procps \
+      fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /opt/telegram && \
+    curl -fsSL "https://telegram.org/dl/desktop/linux" | tar -xJ -C /opt/telegram --strip-components=1 && \
+    chmod 755 /opt/telegram/Telegram
+
+RUN useradd -m -s /bin/bash tg
+
+COPY seam-server /usr/local/bin/seam-server
+COPY seam-notify-bridge.py /usr/local/bin/seam-notify-bridge.py
+COPY entrypoint-telegram.sh /usr/local/bin/entrypoint-telegram.sh
+RUN chmod 755 /usr/local/bin/seam-server /usr/local/bin/seam-notify-bridge.py /usr/local/bin/entrypoint-telegram.sh
+
+ENV DISPLAY=:78
+ENV LANG=C.UTF-8
+ENV QT_QPA_PLATFORM=xcb
+ENV XDG_RUNTIME_DIR=/tmp/seam-tg-runtime
+
+USER tg
+WORKDIR /home/tg
+
+ENTRYPOINT ["/usr/local/bin/entrypoint-telegram.sh"]

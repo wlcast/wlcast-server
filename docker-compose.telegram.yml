@@ -1,0 +1,37 @@
+services:
+  seam-telegram:
+    image: seam-telegram:latest
+    container_name: seam-telegram
+    network_mode: host
+    restart: always
+    shm_size: "1g"
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      - RUST_LOG=info
+      - SEAM_AUDIO_SOURCE=seam_sink.monitor
+    devices:
+      - /dev/nvidia0:/dev/nvidia0
+      - /dev/nvidiactl:/dev/nvidiactl
+      - /dev/nvidia-uvm:/dev/nvidia-uvm
+      - /dev/nvidia-uvm-tools:/dev/nvidia-uvm-tools
+      - /dev/nvidia-modeset:/dev/nvidia-modeset
+    volumes:
+      - /usr/lib/x86_64-linux-gnu/libcuda.so.1:/usr/lib/x86_64-linux-gnu/libcuda.so.1:ro
+      - /usr/lib/x86_64-linux-gnu/libnvidia-encode.so.1:/usr/lib/x86_64-linux-gnu/libnvidia-encode.so.1:ro
+      - /usr/lib/x86_64-linux-gnu/libnvcuvid.so.1:/usr/lib/x86_64-linux-gnu/libnvcuvid.so.1:ro
+      - /usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.1:/usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.1:ro
+      - /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1:/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1:ro
+    command:
+      - "--listen"
+      - "0.0.0.0:58180"
+      - "--advertise-ip"
+      - "192.168.50.5"
+      - "--encoder"
+      - "auto"
+      - "--atlas"
+      - "2560x1920"
+      - "--fps"
+      - "30"
+      - "--bitrate"
+      - "8000000"
