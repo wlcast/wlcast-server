@@ -1575,7 +1575,27 @@ mod imp {
                     (cur, false)
                 }
                 // Client explicitly attached a null buffer -> unmapped.
+                // Per xdg-shell spec, an unmapped xdg_surface must receive a fresh
+                // initial configure on its next commit before attaching a new buffer
+                // (e.g. close-to-tray apps like WeChat/Qt re-showing the same window).
+                // Guard with `!need_initial_configure` so an explicit `attach(None)` on
+                // an initial/remap commit does not undo the configure just emitted above.
                 Some(None) => {
+                    if !need_initial_configure {
+                        if let Some(xs) = self.xdg_surfaces.get_mut(&xdg_id) {
+                            match &mut xs.role {
+                                XdgRole::Toplevel {
+                                    initial_configured, ..
+                                }
+                                | XdgRole::Popup {
+                                    initial_configured, ..
+                                } => {
+                                    *initial_configured = false;
+                                }
+                                XdgRole::None => {}
+                            }
+                        }
+                    }
                     self.remove_window(win_id);
                     return;
                 }
