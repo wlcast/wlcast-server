@@ -2175,23 +2175,9 @@ fn e2e_wayland_ime_v3_burst_input_and_shadow_click_offset() {
     assert!(cropped_ready, "shadow-cropped 300x200 AtlasSlot did not arrive");
 
     // 1) Shadow-crop pointer offset: sending (50, 60) must land at (70, 80) on the Wayland surface.
-    client.send(C2S::PointerMove {
-        win_id,
-        x: 50.0,
-        y: 60.0,
-    });
-    client.send(C2S::PointerButton {
-        win_id,
-        button: 0x110, // BTN_LEFT
-        pressed: true,
-    });
-    client.send(C2S::PointerButton {
-        win_id,
-        button: 0x110,
-        pressed: false,
-    });
-
-    let click_deadline = Instant::now() + Duration::from_secs(5);
+    // Retry periodically while WebRTC dc-input finishes opening after dc-control.
+    let click_deadline = Instant::now() + Duration::from_secs(10);
+    let mut last_send = Instant::now() - Duration::from_secs(1);
     while Instant::now() < click_deadline {
         let got_motion = motions
             .lock()
@@ -2202,7 +2188,28 @@ fn e2e_wayland_ime_v3_burst_input_and_shadow_click_offset() {
         if got_motion && got_btn {
             break;
         }
-        let _ = client.events.recv_timeout(Duration::from_millis(50));
+        if last_send.elapsed() >= Duration::from_millis(150) {
+            last_send = Instant::now();
+            client.send_reliable(C2S::PointerMove {
+                win_id,
+                x: 50.0,
+                y: 60.0,
+            });
+            client.send_reliable(C2S::PointerButton {
+                win_id,
+                button: 0x110, // BTN_LEFT
+                pressed: true,
+            });
+            client.send_reliable(C2S::PointerButton {
+                win_id,
+                button: 0x110,
+                pressed: false,
+            });
+        }
+        match client.events.recv_timeout(Duration::from_millis(50)) {
+            Ok(ClientEvent::Disconnected) => panic!("client disconnected during click test"),
+            _ => {}
+        }
     }
     assert!(
         motions
