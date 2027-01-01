@@ -181,14 +181,14 @@ fn click_window(client: &ClientConnection, win_id: u32, x: f32, y: f32) {
     });
 }
 
-fn qt5_wayland_available() -> bool {
+fn qt6_wayland_available() -> bool {
     Command::new("python3")
-        .args(["-c", "import PyQt5.QtWidgets, dbus, gi.repository.GLib"])
+        .args(["-c", "import PyQt6.QtWidgets, dbus, gi.repository.GLib"])
         .status()
         .is_ok_and(|s| s.success())
 }
 
-/// Full end-to-end regression suite running a real PyQt5 + qtwayland5 application
+/// Full end-to-end regression suite running a real PyQt6 + qt6-wayland application
 /// against `wlcast-server` (Wayland compositor + WebRTC + real `seam-tray-bridge.py` + D-Bus):
 /// 1. Main `QMainWindow` mapping + SNI tray + `dbusmenu` sync.
 /// 2. Hamburger `QMenu` popup -> clicking "设置" -> Settings `QDialog` toplevel opens & closes.
@@ -198,15 +198,15 @@ fn qt5_wayland_available() -> bool {
 /// 6. Close-to-tray (`closeEvent` -> `hide()` -> `attach(None)` unmap) -> SNI `TrayActivate` remaps main window.
 /// 7. Tray right-click `dbusmenu` (`C2S::TrayMenuClick`) opens Settings dialog.
 #[test]
-fn e2e_qt5_wayland_wechat_full_workflow() {
-    if !qt5_wayland_available() {
-        panic!("PyQt5 / dbus / PyGObject not installed (install python3-pyqt5 qtwayland5 python3-dbus python3-gi)");
+fn e2e_qt6_wayland_wechat_full_workflow() {
+    if !qt6_wayland_available() {
+        panic!("PyQt6 / dbus / PyGObject not installed (install python3-pyqt6 qt6-wayland python3-dbus python3-gi)");
     }
 
     init_crypto();
-    let tmp = TempDirGuard(make_temp_dir("qt5-e2e"));
+    let tmp = TempDirGuard(make_temp_dir("qt6-e2e"));
     let events_log = tmp.0.join("events.jsonl");
-    let socket_name = format!("seam-qt5-e2e-{}", std::process::id());
+    let socket_name = format!("seam-qt6-e2e-{}", std::process::id());
 
     // 1. Start an isolated ephemeral D-Bus session daemon.
     let mut dbus_child = Command::new("dbus-daemon")
@@ -298,13 +298,14 @@ fn e2e_qt5_wayland_wechat_full_workflow() {
     }
     assert!(is_connected, "WebRTC client failed to connect");
 
-    // 4. Launch real PyQt5 + qtwayland5 WeChat harness.
+    // 4. Launch real PyQt6 + qt6-wayland WeChat harness.
     let qt_child = Command::new("python3")
         .arg(&qt_harness_script)
         .arg(&events_log)
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .env("WAYLAND_DISPLAY", &socket_name)
         .env("QT_QPA_PLATFORM", "wayland")
+        .env("QT_IM_MODULE", "wayland")
         .env("QT_WAYLAND_DISABLE_WINDOWDECORATION", "1")
         .env("DBUS_SESSION_BUS_ADDRESS", &dbus_addr)
         .stdout(Stdio::null())

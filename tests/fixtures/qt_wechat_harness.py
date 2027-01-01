@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Real Qt5 Wayland test harness reproducing WeChat Linux UI patterns for E2E tests.
+"""Real Qt6 Wayland test harness reproducing WeChat Linux UI patterns for E2E tests.
 
 Covers:
-1. Main QMainWindow (640x480, frameless/no-CSD) with deterministic widget geometry.
+1. Main QMainWindow (640x480) with deterministic widget geometry.
 2. QMenu popup ("聊天文件", "设置") launching a second Toplevel QDialog ("微信设置").
 3. Qt::Popup EmojiPanel (320x260) with tab switching ("默认表情" -> "自定义表情")
    and sticker selection without premature popup dismissal.
@@ -22,8 +22,8 @@ import dbus
 import dbus.mainloop.glib
 import dbus.service
 from gi.repository import GLib
-from PyQt5.QtCore import QObject, Qt, pyqtSignal
-from PyQt5.QtWidgets import (
+from PyQt6.QtCore import QObject, Qt, pyqtSignal
+from PyQt6.QtWidgets import (
     QApplication,
     QDialog,
     QLabel,
@@ -200,7 +200,9 @@ class SettingsDialog(QDialog):
 
 class EmojiPopup(QWidget):
     def __init__(self, parent: QWidget, logger: EventLogger):
-        super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
+        super().__init__(
+            parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
+        )
         self._logger = logger
         self.setFixedSize(320, 260)
         self.setStyleSheet("background-color: #f4f4f4; border: 1px solid #333;")
@@ -264,9 +266,11 @@ class MainWindow(QMainWindow):
         self.settings_dialog = None
         self.emoji_popup = EmojiPopup(self, logger)
 
-        signals.activate_requested.connect(self.restore_from_tray, Qt.QueuedConnection)
+        signals.activate_requested.connect(
+            self.restore_from_tray, Qt.ConnectionType.QueuedConnection
+        )
         signals.settings_requested.connect(
-            self.open_settings_from_tray, Qt.QueuedConnection
+            self.open_settings_from_tray, Qt.ConnectionType.QueuedConnection
         )
 
     def open_hamburger_menu(self):
@@ -331,7 +335,7 @@ def main():
     logger.emit("started")
 
     start_dbus_sni_thread(signals, logger)
-    sys.exit(app.exec_())
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
