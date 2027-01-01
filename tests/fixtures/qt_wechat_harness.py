@@ -13,16 +13,12 @@ Covers:
 """
 
 import json
-import os
 import sys
-import threading
-import time
 
 import dbus
 import dbus.mainloop.glib
 import dbus.service
-from gi.repository import GLib
-from PyQt6.QtCore import QObject, Qt, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
     QDialog,
@@ -38,15 +34,13 @@ from PyQt6.QtWidgets import (
 class EventLogger:
     def __init__(self, path: str):
         self._path = path
-        self._lock = threading.Lock()
 
     def emit(self, event: str, **kwargs):
         rec = {"event": event, **kwargs}
         line = json.dumps(rec, ensure_ascii=False)
-        with self._lock:
-            with open(self._path, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
-                f.flush()
+        with open(self._path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+            f.flush()
 
 
 class TrayBridgeSignals(QObject):
@@ -140,43 +134,42 @@ class HarnessSniItem(dbus.service.Object):
         )
 
 
-def start_dbus_sni_thread(signals: TrayBridgeSignals, logger: EventLogger):
-    def worker():
+def setup_dbus_sni(signals: TrayBridgeSignals, logger: EventLogger):
+    """Export SNI + dbusmenu on Qt's main-thread GLib event loop (QEventDispatcherGlib)."""
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    menu = HarnessDbusMenu(bus, "/MenuBar", signals, logger)
+    item = HarnessSniItem(bus, "/StatusNotifierItem", signals, logger)
+
+    attempts = {"count": 0}
+    timer = QTimer()
+    timer.setInterval(100)
+
+    def try_register():
+        attempts["count"] += 1
         try:
-            dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
-            bus = dbus.SessionBus()
-            _menu = HarnessDbusMenu(bus, "/MenuBar", signals, logger)
-            _item = HarnessSniItem(bus, "/StatusNotifierItem", signals, logger)
-
-            # Wait for seam-tray-bridge's StatusNotifierWatcher on the session bus.
-            watcher = None
-            for _ in range(100):
-                try:
-                    watcher = bus.get_object(
-                        "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher"
-                    )
-                    break
-                except dbus.DBusException:
-                    time.sleep(0.1)
-
-            if watcher is None:
-                logger.emit("sni_error", reason="StatusNotifierWatcher not found")
-                return
-
-            # Call RegisterStatusNotifierItem asynchronously while pumping GLib.MainLoop
-            # so GetAll() and GetLayout() callbacks from seam-tray-bridge do not deadlock.
-            iface = dbus.Interface(watcher, "org.kde.StatusNotifierWatcher")
-            iface.RegisterStatusNotifierItem(
-                "/StatusNotifierItem",
-                reply_handler=lambda: logger.emit("sni_registered"),
-                error_handler=lambda e: logger.emit("sni_error", reason=str(e)),
+            watcher = bus.get_object(
+                "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher"
             )
-            GLib.MainLoop().run()
-        except Exception as exc:
-            logger.emit("sni_error", reason=repr(exc))
+        except dbus.DBusException:
+            if attempts["count"] >= 100:
+                timer.stop()
+                logger.emit("sni_error", reason="StatusNotifierWatcher not found")
+            return
 
-    t = threading.Thread(target=worker, daemon=True)
-    t.start()
+        timer.stop()
+        iface = dbus.Interface(watcher, "org.kde.StatusNotifierWatcher")
+        iface.RegisterStatusNotifierItem(
+            "/StatusNotifierItem",
+            reply_handler=lambda: logger.emit("sni_registered"),
+            error_handler=lambda e: logger.emit("sni_error", reason=str(e)),
+        )
+
+    timer.timeout.connect(try_register)
+    timer.start()
+    try_register()
+    # Keep strong references alive for the lifetime of the QApplication.
+    return (bus, menu, item, timer)
 
 
 class SettingsDialog(QDialog):
@@ -334,7 +327,7 @@ def main():
     win.show()
     logger.emit("started")
 
-    start_dbus_sni_thread(signals, logger)
+    _dbus_refs = setup_dbus_sni(signals, logger)
     sys.exit(app.exec())
 
 

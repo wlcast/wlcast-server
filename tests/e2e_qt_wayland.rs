@@ -246,16 +246,43 @@ fn e2e_qt6_wayland_wechat_full_workflow() {
     let tray_bridge_script = manifest_dir.join("scripts/seam-tray-bridge.py");
     let qt_harness_script = manifest_dir.join("tests/fixtures/qt_wechat_harness.py");
 
-    let tray_bridge = Command::new("python3")
+    let mut tray_bridge = Command::new("python3")
         .arg(&tray_bridge_script)
         .env("DBUS_SESSION_BUS_ADDRESS", &dbus_addr)
         .env("SEAM_TRAY_LISTEN_ADDR", &tray_listen_addr)
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn seam-tray-bridge.py");
+    let tray_stderr = tray_bridge.stderr.take().expect("seam-tray-bridge stderr");
+    let mut tray_reader = BufReader::new(tray_stderr);
+    let mut tray_ready = false;
+    loop {
+        let mut line = String::new();
+        let n = tray_reader
+            .read_line(&mut line)
+            .expect("read seam-tray-bridge stderr");
+        if n == 0 {
+            break;
+        }
+        eprint!("{line}");
+        if line.contains("seam-tray-bridge listening") {
+            tray_ready = true;
+            break;
+        }
+    }
+    assert!(
+        tray_ready,
+        "seam-tray-bridge.py exited before reporting listening readiness"
+    );
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        while tray_reader.read_line(&mut line).unwrap_or(0) > 0 {
+            eprint!("{line}");
+            line.clear();
+        }
+    });
     let _tray_guard = ChildGuard::new(tray_bridge);
-    std::thread::sleep(Duration::from_millis(300));
 
     // 3. Spawn real wlcast-server in Wayland compositor mode.
     let prev_xdg = std::env::var_os("XDG_RUNTIME_DIR");
