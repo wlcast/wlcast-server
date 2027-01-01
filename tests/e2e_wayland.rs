@@ -2313,9 +2313,29 @@ fn e2e_wayland_close_to_tray_unmap_and_remap_configure() {
     use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle};
     use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-    let tmp = TempDir::new("e2e-close-to-tray-remap");
-    let socket_path = tmp.path.join("wl-close-remap.sock");
-    let server = ServerGuard::spawn(&socket_path, false, 1024, 768);
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    init_crypto();
+
+    let tmp = TempDirGuard(make_temp_dir("e2e-close-to-tray-remap"));
+    let server = spawn_server(ServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        mode: CaptureMode::Wayland {
+            socket: None,
+            xwayland: false,
+        },
+        atlas_w: 1024,
+        atlas_h: 768,
+        fps: 15,
+        ..ServerConfig::default()
+    })
+    .expect("spawn_server close-to-tray remap");
+
+    let socket_name = server
+        .wayland_socket
+        .clone()
+        .expect("server should expose wayland_socket");
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR set by server");
+    let socket_path = PathBuf::from(&runtime_dir).join(&socket_name);
 
     let wl_stop = Arc::new(AtomicBool::new(false));
     let wl_stop_c = wl_stop.clone();
@@ -2325,7 +2345,7 @@ fn e2e_wayland_close_to_tray_unmap_and_remap_configure() {
     let got_close_c = got_close.clone();
     let remap_configured = Arc::new(AtomicBool::new(false));
     let remap_configured_c = remap_configured.clone();
-    let wl_tmp = tmp.path.clone();
+    let wl_tmp = tmp.0.clone();
 
     struct TrayRemapState {
         compositor: Option<wl_compositor::WlCompositor>,
