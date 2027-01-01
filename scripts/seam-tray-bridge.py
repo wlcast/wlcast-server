@@ -19,10 +19,98 @@ from gi.repository import GLib
 WATCHER_BUS = "org.kde.StatusNotifierWatcher"
 WATCHER_PATH = "/StatusNotifierWatcher"
 SNI_IFACE = "org.kde.StatusNotifierItem"
+DBUSMENU_IFACE = "com.canonical.dbusmenu"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
 
 UDP_SERVER = ("127.0.0.1", 58190)
 UDP_LISTEN = ("127.0.0.1", 58191)
+
+
+def clean_dbusmenu_label(raw: str) -> str:
+    """Unescape dbusmenu mnemonic underscores ('__' -> '_', single '_' stripped)."""
+    out = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "_":
+            if i + 1 < n and raw[i + 1] == "_":
+                out.append("_")
+                i += 2
+                continue
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def parse_dbusmenu_children(children, depth: int = 0, budget=None):
+    """Recursively parse com.canonical.dbusmenu layout children into compact dicts."""
+    if budget is None:
+        budget = [128]
+    if depth >= 6 or budget[0] <= 0:
+        return []
+    out = []
+    for raw_child in children or []:
+        if budget[0] <= 0:
+            break
+        try:
+            item_id = int(raw_child[0])
+            props = raw_child[1]
+            sub_children = raw_child[2]
+        except Exception:
+            continue
+        visible = props.get("visible", True)
+        if visible is False or visible == 0:
+            continue
+        is_sep = str(props.get("type", "") or "") == "separator"
+        enabled = bool(props.get("enabled", True))
+        label = "" if is_sep else clean_dbusmenu_label(str(props.get("label", "") or "")).strip()
+        toggle_type = str(props.get("toggle-type", "") or "")
+        checked = None
+        if toggle_type in ("checkmark", "radio"):
+            try:
+                tstate = int(props.get("toggle-state", -1))
+                if tstate in (0, 1):
+                    checked = tstate == 1
+            except Exception:
+                checked = None
+        budget[0] -= 1
+        parsed_kids = parse_dbusmenu_children(sub_children, depth + 1, budget)
+        if not is_sep and not label and not parsed_kids:
+            continue
+        out.append(
+            {
+                "id": item_id,
+                "label": label,
+                "enabled": enabled,
+                "is_separator": is_sep,
+                "checked": checked,
+                "children": parsed_kids,
+            }
+        )
+    return out
+
+
+def encode_tray_menu_items(items) -> bytes:
+    buf = bytearray()
+    buf.extend(struct.pack("!H", len(items)))
+    for it in items:
+        flags = 0
+        if it["enabled"]:
+            flags |= 1
+        if it["is_separator"]:
+            flags |= 2
+        if it["checked"] is not None:
+            flags |= 4
+            if it["checked"]:
+                flags |= 8
+        label_b = it["label"].encode("utf-8")[:255].decode("utf-8", errors="ignore").encode("utf-8")
+        buf.extend(struct.pack("!iBH", int(it["id"]), flags, len(label_b)))
+        buf.extend(label_b)
+        buf.extend(encode_tray_menu_items(it["children"]))
+    return bytes(buf)
 
 
 def argb_to_rgba_scaled(w: int, h: int, raw: bytes, max_dim: int = 32):
@@ -73,6 +161,8 @@ class SeamTrayWatcher(dbus.service.Object):
         super().__init__(bus, WATCHER_PATH)
         self._bus = bus
         self._items = {}  # key -> (bus_name, obj_path)
+        self._menu_paths = {}  # key -> (bus_name, menu_path)
+        self._watched_menus = set()  # set of (bus_name, menu_path)
         self._peers = [UDP_SERVER]  # active seam-server session UDP endpoints
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._cmd_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -154,6 +244,9 @@ class SeamTrayWatcher(dbus.service.Object):
         gone = [k for k, (bn, _) in self._items.items() if bn == name]
         for k in gone:
             del self._items[k]
+            mp = self._menu_paths.pop(k, None)
+            if mp is not None:
+                self._watched_menus.discard(mp)
             self.StatusNotifierItemUnregistered(k)
             self._send_remove(k)
 
@@ -214,6 +307,67 @@ class SeamTrayWatcher(dbus.service.Object):
             except OSError:
                 pass
 
+        menu_path = str(all_props.get("Menu", "") or "").strip()
+        if menu_path.startswith("/") and menu_path != "/":
+            mp = (bus_name, menu_path)
+            self._menu_paths[key] = mp
+            if mp not in self._watched_menus:
+                self._watched_menus.add(mp)
+                for sig in ("LayoutUpdated", "ItemsPropertiesUpdated"):
+                    self._bus.add_signal_receiver(
+                        lambda *_a, k=key: self._push_menu(k, call_about_to_show=False),
+                        signal_name=sig,
+                        dbus_interface=DBUSMENU_IFACE,
+                        bus_name=bus_name,
+                        path=menu_path,
+                    )
+            self._push_menu(key)
+
+    def _push_menu(self, key, call_about_to_show: bool = True):
+        mp = self._menu_paths.get(key)
+        if not mp:
+            return
+        bus_name, menu_path = mp
+        try:
+            proxy = self._bus.get_object(bus_name, menu_path)
+            menu_iface = dbus.Interface(proxy, DBUSMENU_IFACE)
+            if call_about_to_show:
+                try:
+                    menu_iface.AboutToShow(dbus.Int32(0))
+                except Exception:
+                    pass
+            _rev, layout = menu_iface.GetLayout(
+                dbus.Int32(0),
+                dbus.Int32(-1),
+                dbus.Array(
+                    [
+                        "label",
+                        "enabled",
+                        "visible",
+                        "type",
+                        "toggle-type",
+                        "toggle-state",
+                        "children-display",
+                    ],
+                    signature="s",
+                ),
+            )
+            items = parse_dbusmenu_children(layout[2])
+        except Exception as e:
+            sys.stderr.write(f"seam-tray-bridge: GetLayout({key}) failed: {e}\n")
+            sys.stderr.flush()
+            return
+
+        id_b = key.encode("utf-8")[:255].decode("utf-8", errors="ignore").encode("utf-8")
+        pkt = struct.pack("!BH", 3, len(id_b)) + id_b + encode_tray_menu_items(items)
+        if len(pkt) > 32000:
+            return
+        for peer in list(self._peers):
+            try:
+                self._sock.sendto(pkt, peer)
+            except OSError:
+                pass
+
     def _send_remove(self, key):
         id_b = key.encode("utf-8")[:255].decode("utf-8", errors="ignore").encode("utf-8")
         pkt = struct.pack("!BH", 2, len(id_b)) + id_b
@@ -251,6 +405,31 @@ class SeamTrayWatcher(dbus.service.Object):
                         iface.Activate(dbus.Int32(x), dbus.Int32(y))
                     except Exception as e:
                         sys.stderr.write(f"seam-tray-bridge: Activate({key}) failed: {e}\n")
+                        sys.stderr.flush()
+        elif text.startswith("menu_click\t"):
+            parts = text.split("\t")
+            if len(parts) >= 3:
+                key = parts[1]
+                try:
+                    item_id = int(parts[2])
+                except ValueError:
+                    return True
+                mp = self._menu_paths.get(key)
+                if mp:
+                    bus_name, menu_path = mp
+                    try:
+                        proxy = self._bus.get_object(bus_name, menu_path)
+                        menu_iface = dbus.Interface(proxy, DBUSMENU_IFACE)
+                        menu_iface.Event(
+                            dbus.Int32(item_id),
+                            dbus.String("clicked"),
+                            dbus.Int32(0),
+                            dbus.UInt32(0),
+                        )
+                    except Exception as e:
+                        sys.stderr.write(
+                            f"seam-tray-bridge: Event({key}, {item_id}) failed: {e}\n"
+                        )
                         sys.stderr.flush()
         return True
 
