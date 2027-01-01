@@ -142,30 +142,38 @@ class HarnessSniItem(dbus.service.Object):
 
 def start_dbus_sni_thread(signals: TrayBridgeSignals, logger: EventLogger):
     def worker():
-        dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
-        bus = dbus.SessionBus()
-        _menu = HarnessDbusMenu(bus, "/MenuBar", signals, logger)
-        _item = HarnessSniItem(bus, "/StatusNotifierItem", signals, logger)
+        try:
+            dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+            bus = dbus.SessionBus()
+            _menu = HarnessDbusMenu(bus, "/MenuBar", signals, logger)
+            _item = HarnessSniItem(bus, "/StatusNotifierItem", signals, logger)
 
-        # Wait for seam-tray-bridge's StatusNotifierWatcher on the session bus.
-        watcher = None
-        for _ in range(100):
-            try:
-                watcher = bus.get_object(
-                    "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher"
-                )
-                break
-            except dbus.DBusException:
-                time.sleep(0.1)
+            # Wait for seam-tray-bridge's StatusNotifierWatcher on the session bus.
+            watcher = None
+            for _ in range(100):
+                try:
+                    watcher = bus.get_object(
+                        "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher"
+                    )
+                    break
+                except dbus.DBusException:
+                    time.sleep(0.1)
 
-        if watcher is None:
-            logger.emit("sni_error", reason="StatusNotifierWatcher not found")
-            return
+            if watcher is None:
+                logger.emit("sni_error", reason="StatusNotifierWatcher not found")
+                return
 
-        iface = dbus.Interface(watcher, "org.kde.StatusNotifierWatcher")
-        iface.RegisterStatusNotifierItem("/StatusNotifierItem")
-        logger.emit("sni_registered")
-        GLib.MainLoop().run()
+            # Call RegisterStatusNotifierItem asynchronously while pumping GLib.MainLoop
+            # so GetAll() and GetLayout() callbacks from seam-tray-bridge do not deadlock.
+            iface = dbus.Interface(watcher, "org.kde.StatusNotifierWatcher")
+            iface.RegisterStatusNotifierItem(
+                "/StatusNotifierItem",
+                reply_handler=lambda: logger.emit("sni_registered"),
+                error_handler=lambda e: logger.emit("sni_error", reason=str(e)),
+            )
+            GLib.MainLoop().run()
+        except Exception as exc:
+            logger.emit("sni_error", reason=repr(exc))
 
     t = threading.Thread(target=worker, daemon=True)
     t.start()

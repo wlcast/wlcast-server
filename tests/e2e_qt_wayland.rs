@@ -244,7 +244,7 @@ fn e2e_qt5_wayland_wechat_full_workflow() {
         .env("DBUS_SESSION_BUS_ADDRESS", &dbus_addr)
         .env("SEAM_TRAY_LISTEN_ADDR", &tray_listen_addr)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn seam-tray-bridge.py");
     let _tray_guard = ChildGuard::new(tray_bridge);
