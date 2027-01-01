@@ -58,6 +58,7 @@ struct HarnessState {
     windows: HashMap<u32, WindowMeta>,
     destroyed: HashSet<u32>,
     atlas_wins: HashSet<u32>,
+    ime_enabled: HashMap<u32, bool>,
     tray_id: Option<String>,
     tray_menu: Vec<TrayMenuItem>,
 }
@@ -68,6 +69,7 @@ impl HarnessState {
             windows: HashMap::new(),
             destroyed: HashSet::new(),
             atlas_wins: HashSet::new(),
+            ime_enabled: HashMap::new(),
             tray_id: None,
             tray_menu: Vec::new(),
         }
@@ -105,6 +107,11 @@ impl HarnessState {
                 }
                 S2C::TrayMenuUpdate { items, .. } => {
                     self.tray_menu = items;
+                }
+                S2C::ImeState {
+                    win_id, enabled, ..
+                } => {
+                    self.ime_enabled.insert(win_id, enabled);
                 }
                 _ => {}
             }
@@ -299,13 +306,15 @@ fn e2e_qt6_wayland_wechat_full_workflow() {
     assert!(is_connected, "WebRTC client failed to connect");
 
     // 4. Launch real PyQt6 + qt6-wayland WeChat harness.
+    // Note: QT_IM_MODULE must be unset on Qt 6.4 so QWaylandIntegration selects its
+    // built-in QWaylandInputContext (zwp_text_input_v3).
     let qt_child = Command::new("python3")
         .arg(&qt_harness_script)
         .arg(&events_log)
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .env("WAYLAND_DISPLAY", &socket_name)
         .env("QT_QPA_PLATFORM", "wayland")
-        .env("QT_IM_MODULE", "wayland")
+        .env_remove("QT_IM_MODULE")
         .env("QT_WAYLAND_DISABLE_WINDOWDECORATION", "1")
         .env("DBUS_SESSION_BUS_ADDRESS", &dbus_addr)
         .stdout(Stdio::null())
@@ -495,9 +504,15 @@ fn e2e_qt6_wayland_wechat_full_workflow() {
         "Phase 4 failed: EmojiPopup did not dismiss on outside click"
     );
 
-    // Phase 5: Chinese + emoji IME commit into real Qt5 QLineEdit via zwp_text_input_v3.
+    // Phase 5: Chinese + emoji IME commit into real Qt6 QLineEdit via zwp_text_input_v3.
     click_window(&client, main_win, 100.0, 102.0);
-    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        state.drain_until(&client, Duration::from_secs(6), |s| {
+            s.ime_enabled.get(&main_win) == Some(&true)
+        }),
+        "Phase 5 failed: QLineEdit did not enable zwp_text_input_v3 (S2C::ImeState enabled=true). ime_enabled={:?}",
+        state.ime_enabled
+    );
     client.send_reliable(C2S::ImeCommit {
         win_id: main_win,
         text: "你好微信🎉".into(),
