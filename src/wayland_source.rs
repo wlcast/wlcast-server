@@ -4789,6 +4789,7 @@ xkb_symbols "(unnamed)" {
         tray_sock: Option<std::net::UdpSocket>,
         tray_bridge_addr: String,
         tray_items: HashMap<String, TrayItem>,
+        tray_menus: HashMap<String, Vec<wlcast_proto::TrayMenuItem>>,
         initial_events: Vec<S2C>,
         dirty: bool,
     }
@@ -4833,6 +4834,7 @@ xkb_symbols "(unnamed)" {
                 tray_sock,
                 tray_bridge_addr,
                 tray_items: HashMap::new(),
+                tray_menus: HashMap::new(),
                 initial_events: Vec::new(),
                 dirty: true,
             };
@@ -4886,6 +4888,10 @@ xkb_symbols "(unnamed)" {
                             }
                             S2C::TrayRemove { id } => {
                                 self.tray_items.remove(id);
+                                self.tray_menus.remove(id);
+                            }
+                            S2C::TrayMenuUpdate { id, items } => {
+                                self.tray_menus.insert(id.clone(), items.clone());
                             }
                             _ => {}
                         }
@@ -5096,6 +5102,12 @@ xkb_symbols "(unnamed)" {
                         icon_rgba: item.icon_rgba.clone(),
                     });
                 }
+                if let Some(items) = self.tray_menus.get(id) {
+                    out.push(S2C::TrayMenuUpdate {
+                        id: id.clone(),
+                        items: items.clone(),
+                    });
+                }
             }
             out
         }
@@ -5130,6 +5142,13 @@ xkb_symbols "(unnamed)" {
                 C2S::TrayActivate { id, x, y } => {
                     if let Some(ref sock) = self.tray_sock {
                         let payload = format!("activate\t{id}\t{x}\t{y}");
+                        let _ = sock.send_to(payload.as_bytes(), &self.tray_bridge_addr);
+                    }
+                    return Vec::new();
+                }
+                C2S::TrayMenuClick { id, item_id } => {
+                    if let Some(ref sock) = self.tray_sock {
+                        let payload = format!("menu_click\t{id}\t{item_id}");
                         let _ = sock.send_to(payload.as_bytes(), &self.tray_bridge_addr);
                     }
                     return Vec::new();

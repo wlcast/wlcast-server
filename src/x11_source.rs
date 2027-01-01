@@ -156,6 +156,7 @@ pub struct X11CompositeSource {
     notify_sock: Option<UdpSocket>,
     tray_sock: Option<UdpSocket>,
     tray_items: HashMap<String, TrayItem>,
+    tray_menus: HashMap<String, Vec<wlcast_proto::TrayMenuItem>>,
     xembed_tray_wins: HashMap<String, Window>,
     desktop_icon_cache: HashMap<String, Option<(u16, u16, Vec<u8>)>>,
     last_xembed_scan: Instant,
@@ -294,6 +295,7 @@ impl X11CompositeSource {
             notify_sock,
             tray_sock,
             tray_items: HashMap::new(),
+            tray_menus: HashMap::new(),
             xembed_tray_wins: HashMap::new(),
             desktop_icon_cache: HashMap::new(),
             last_xembed_scan: Instant::now() - Duration::from_secs(10),
@@ -1362,6 +1364,12 @@ impl WindowSource for X11CompositeSource {
                 icon_h: item.icon_h,
                 icon_rgba: item.icon_rgba.clone(),
             });
+            if let Some(items) = self.tray_menus.get(&item.id) {
+                msgs.push(S2C::TrayMenuUpdate {
+                    id: item.id.clone(),
+                    items: items.clone(),
+                });
+            }
         }
         if let Some(ref s) = self.tray_sock {
             let _ = s.send_to(b"sync", "127.0.0.1:58191");
@@ -1814,6 +1822,10 @@ impl WindowSource for X11CompositeSource {
                         }
                         S2C::TrayRemove { id } => {
                             self.tray_items.remove(id);
+                            self.tray_menus.remove(id);
+                        }
+                        S2C::TrayMenuUpdate { id, items } => {
+                            self.tray_menus.insert(id.clone(), items.clone());
                         }
                         _ => {}
                     }
@@ -2289,6 +2301,13 @@ impl WindowSource for X11CompositeSource {
                     }
                 }
             }
+            C2S::TrayMenuClick { id, item_id } => {
+                tracing::info!("C2S::TrayMenuClick id={id} item_id={item_id}");
+                if let Some(ref sock) = self.tray_sock {
+                    let msg = format!("menu_click\t{id}\t{item_id}");
+                    let _ = sock.send_to(msg.as_bytes(), "127.0.0.1:58191");
+                }
+            }
             C2S::ClipboardUpdate { text } => {
                 let _ = self.clip_set_tx.send(ClipboardCmd::SetText(text));
             }
@@ -2445,8 +2464,67 @@ pub(crate) fn parse_tray_datagram(buf: &[u8]) -> Option<S2C> {
             let id = std::str::from_utf8(buf.get(3..3 + id_len)?).ok()?.to_string();
             Some(S2C::TrayRemove { id })
         }
+        3 => {
+            if buf.len() < 3 {
+                return None;
+            }
+            let id_len = u16::from_be_bytes([buf[1], buf[2]]) as usize;
+            let mut off = 3usize;
+            let id = std::str::from_utf8(buf.get(off..off + id_len)?).ok()?.to_string();
+            off += id_len;
+            let mut budget = 256usize;
+            let items = parse_tray_menu_items(buf, &mut off, 0, &mut budget)?;
+            Some(S2C::TrayMenuUpdate { id, items })
+        }
         _ => None,
     }
+}
+
+fn parse_tray_menu_items(
+    buf: &[u8],
+    off: &mut usize,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<Vec<wlcast_proto::TrayMenuItem>> {
+    if depth > 8 {
+        return None;
+    }
+    let count_bytes = buf.get(*off..*off + 2)?;
+    let count = u16::from_be_bytes([count_bytes[0], count_bytes[1]]) as usize;
+    *off += 2;
+    let mut items = Vec::with_capacity(count.min(*budget));
+    for _ in 0..count {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        let hdr = buf.get(*off..*off + 7)?;
+        let item_id = i32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let flags = hdr[4];
+        let label_len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+        *off += 7;
+        let label = std::str::from_utf8(buf.get(*off..*off + label_len)?)
+            .ok()?
+            .to_string();
+        *off += label_len;
+        let children = parse_tray_menu_items(buf, off, depth + 1, budget)?;
+        let enabled = (flags & 1) != 0;
+        let is_separator = (flags & 2) != 0;
+        let checked = if (flags & 4) != 0 {
+            Some((flags & 8) != 0)
+        } else {
+            None
+        };
+        items.push(wlcast_proto::TrayMenuItem {
+            id: item_id,
+            label,
+            enabled,
+            is_separator,
+            checked,
+            children,
+        });
+    }
+    Some(items)
 }
 
 /// Background worker that watches X11 `CLIPBOARD` (both UTF-8 text and `image/png`) via `xclip`
@@ -3015,6 +3093,57 @@ mod tests {
             max_h: Some(200),
         };
         assert_eq!(clamp_resize_to_hints(100, 100, 3840, 2160, bad), (500, 400));
+    }
+
+    #[test]
+    fn parse_tray_datagram_decodes_type3_menu_and_rejects_truncated() {
+        let mut pkt = Vec::new();
+        let id = b"org.kde.StatusNotifierItem-40-2/StatusNotifierItem";
+        pkt.push(3u8);
+        pkt.extend_from_slice(&(id.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(id);
+        // 2 top-level items: "显示" (enabled, checked=Some(true), 0 children) and separator
+        pkt.extend_from_slice(&2u16.to_be_bytes());
+        let lbl = "显示".as_bytes();
+        pkt.extend_from_slice(&10i32.to_be_bytes());
+        pkt.push(1 | 4 | 8); // enabled + has_checked + checked
+        pkt.extend_from_slice(&(lbl.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(lbl);
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        // separator
+        pkt.extend_from_slice(&11i32.to_be_bytes());
+        pkt.push(1 | 2); // enabled + is_separator
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+
+        let parsed = super::parse_tray_datagram(&pkt).expect("type 3 menu");
+        assert_eq!(
+            parsed,
+            wlcast_proto::S2C::TrayMenuUpdate {
+                id: String::from_utf8(id.to_vec()).unwrap(),
+                items: vec![
+                    wlcast_proto::TrayMenuItem {
+                        id: 10,
+                        label: "显示".into(),
+                        enabled: true,
+                        is_separator: false,
+                        checked: Some(true),
+                        children: vec![],
+                    },
+                    wlcast_proto::TrayMenuItem {
+                        id: 11,
+                        label: String::new(),
+                        enabled: true,
+                        is_separator: true,
+                        checked: None,
+                        children: vec![],
+                    },
+                ],
+            }
+        );
+
+        // Truncated packet must return None safely.
+        assert!(super::parse_tray_datagram(&pkt[..pkt.len() - 3]).is_none());
     }
 }
 
