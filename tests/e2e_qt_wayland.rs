@@ -201,7 +201,7 @@ fn qt6_wayland_available() -> bool {
 /// 2. Hamburger `QMenu` popup -> clicking "设置" -> Settings `QDialog` toplevel opens & closes.
 /// 3. Emoji `Qt::Popup` -> switching to "自定义表情" tab keeps popup open -> sticker click succeeds.
 /// 4. Outside click dismisses `Qt::Popup`.
-/// 5. Chinese + emoji IME (`zwp_text_input_v3`) into real `QLineEdit`.
+/// 5. Real `wl_keyboard` (`C2S::KeyEvent`) typing into `QLineEdit`.
 /// 6. Close-to-tray (`closeEvent` -> `hide()` -> `attach(None)` unmap) -> SNI `TrayActivate` remaps main window.
 /// 7. Tray right-click `dbusmenu` (`C2S::TrayMenuClick`) opens Settings dialog.
 #[test]
@@ -504,28 +504,35 @@ fn e2e_qt6_wayland_wechat_full_workflow() {
         "Phase 4 failed: EmojiPopup did not dismiss on outside click"
     );
 
-    // Phase 5: Chinese + emoji IME commit into real Qt6 QLineEdit via zwp_text_input_v3.
+    // Phase 5: Real wl_keyboard typing (C2S::KeyEvent) into Qt6 QLineEdit.
+    // (zwp_text_input_v3 Chinese IME is covered by e2e_wayland.rs; Ubuntu 24.04 ships Qt 6.4
+    // which predates Qt 6.6's QWaylandTextInputv3.)
     click_window(&client, main_win, 100.0, 102.0);
-    assert!(
-        state.drain_until(&client, Duration::from_secs(6), |s| {
-            s.ime_enabled.get(&main_win) == Some(&true)
-        }),
-        "Phase 5 failed: QLineEdit did not enable zwp_text_input_v3 (S2C::ImeState enabled=true). ime_enabled={:?}",
-        state.ime_enabled
-    );
-    client.send_reliable(C2S::ImeCommit {
-        win_id: main_win,
-        text: "你好微信🎉".into(),
-    });
+    std::thread::sleep(Duration::from_millis(80));
+    for keycode in [35u32, 23u32] {
+        // Linux evdev KEY_H (35), KEY_I (23) -> "hi"
+        client.send_reliable(C2S::KeyEvent {
+            keycode,
+            pressed: true,
+            modifiers: 0,
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        client.send_reliable(C2S::KeyEvent {
+            keycode,
+            pressed: false,
+            modifiers: 0,
+        });
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(
         wait_for_log_contains(
             &mut state,
             &client,
             &events_log,
-            "你好微信🎉",
+            "\"text\": \"hi\"",
             Duration::from_secs(6)
         ),
-        "Phase 5 failed: QLineEdit did not receive zwp_text_input_v3 ImeCommit. log={}",
+        "Phase 5 failed: QLineEdit did not receive wl_keyboard KeyEvent input. log={}",
         read_events_log(&events_log)
     );
 

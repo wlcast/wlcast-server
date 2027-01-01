@@ -6,7 +6,7 @@ Covers:
 2. QMenu popup ("聊天文件", "设置") launching a second Toplevel QDialog ("微信设置").
 3. Qt::Popup EmojiPanel (320x260) with tab switching ("默认表情" -> "自定义表情")
    and sticker selection without premature popup dismissal.
-4. QLineEdit receiving zwp_text_input_v3 Chinese/emoji IME commits.
+4. QLineEdit receiving real wl_keyboard key events.
 5. Close-to-tray (closeEvent -> hide(), triggering wl_surface.attach(None) unmap)
    and D-Bus StatusNotifierItem Activate -> show()/raise()/activateWindow() remap.
 6. D-Bus com.canonical.dbusmenu right-click menu ("打开设置", "显示主窗口").
