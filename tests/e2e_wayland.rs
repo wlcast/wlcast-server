@@ -241,6 +241,50 @@ fn create_solid_shm_buffer(
     (pool, buffer)
 }
 
+/// Create an `Argb8888` buffer (`w x h`) with a `margin`-px fully transparent outer
+/// border (`alpha = 0`) surrounding an opaque solid RGB center (`alpha = 255`).
+fn create_argb_shadow_shm_buffer<S>(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<S>,
+    tmp_dir: &Path,
+    seq: u32,
+    w: i32,
+    h: i32,
+    margin: i32,
+    rgb: (u8, u8, u8),
+) -> (wl_shm_pool::WlShmPool, wl_buffer::WlBuffer)
+where
+    S: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ()> + 'static,
+{
+    let stride = w * 4;
+    let byte_len = (stride * h) as usize;
+    let path = tmp_dir.join(format!("shm-argb-{seq}.bin"));
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .expect("create argb shm backing file");
+    let _ = fs::remove_file(&path);
+
+    let opaque = [rgb.2, rgb.1, rgb.0, 0xff]; // Argb8888 little-endian: B, G, R, A
+    let mut data = vec![0u8; byte_len];
+    for y in margin..(h - margin) {
+        let row_off = (y * stride) as usize;
+        for x in margin..(w - margin) {
+            let off = row_off + (x * 4) as usize;
+            data[off..off + 4].copy_from_slice(&opaque);
+        }
+    }
+    file.write_all(&data).expect("write argb shm pixels");
+    file.flush().expect("flush argb shm file");
+
+    let pool = shm.create_pool(file.as_fd(), byte_len as i32, qh, ());
+    let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, qh, ());
+    (pool, buffer)
+}
+
 /// 1. Session Manager, `.desktop` App Launcher, URL Routing & Reconnect Race E2E (Wayland server).
 #[test]
 fn e2e_session_manager_launcher_url_routing_and_reconnect() {
@@ -1330,4 +1374,392 @@ fn xwayland_child_window_helper() {
             Err(_) => break,
         }
     }
+}
+
+/// 4. Real `scripts/seam-tray-bridge.py` on an ephemeral `dbus-run-session`:
+///    Verifies `org.kde.StatusNotifierWatcher` exposes the three `<property>`
+///    declarations in `Introspect()` XML (required by Qt 5.15 `QDBusTrayIcon`)
+///    and relays a real SNI item registration over UDP.
+#[test]
+fn e2e_tray_bridge_dbus_introspect_and_sni_properties() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts")
+        .join("seam-tray-bridge.py");
+    assert!(
+        script_path.is_file(),
+        "missing {}",
+        script_path.display()
+    );
+
+    let py_check = r#"
+import os, socket, subprocess, sys, time
+import dbus, dbus.service, dbus.mainloop.glib
+
+script = sys.argv[1]
+srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+srv.bind(("127.0.0.1", 0))
+srv.settimeout(5.0)
+srv_port = srv.getsockname()[1]
+
+lst_probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+lst_probe.bind(("127.0.0.1", 0))
+lst_port = lst_probe.getsockname()[1]
+lst_probe.close()
+
+env = os.environ.copy()
+env["SEAM_TRAY_SERVER_ADDR"] = f"127.0.0.1:{srv_port}"
+env["SEAM_TRAY_LISTEN_ADDR"] = f"127.0.0.1:{lst_port}"
+
+bridge = subprocess.Popen([sys.executable, script], env=env)
+try:
+    bus = dbus.SessionBus()
+    watcher = None
+    for _ in range(50):
+        try:
+            watcher = bus.get_object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
+            break
+        except dbus.DBusException:
+            time.sleep(0.1)
+    assert watcher is not None, "StatusNotifierWatcher did not appear on D-Bus"
+
+    introspect = dbus.Interface(watcher, "org.freedesktop.DBus.Introspectable")
+    xml = str(introspect.Introspect())
+    for expected in (
+        'name="IsStatusNotifierHostRegistered" type="b" access="read"',
+        'name="RegisteredStatusNotifierItems" type="as" access="read"',
+        'name="ProtocolVersion" type="i" access="read"',
+    ):
+        assert expected in xml, f"Missing {expected} in Introspect() XML:\n{xml}"
+
+    props = dbus.Interface(watcher, "org.freedesktop.DBus.Properties")
+    assert bool(props.Get("org.kde.StatusNotifierWatcher", "IsStatusNotifierHostRegistered")) is True
+
+    # Register a minimal SNI item and confirm watcher records it and emits a UDP upsert (type=1).
+    iface = dbus.Interface(watcher, "org.kde.StatusNotifierWatcher")
+    iface.RegisterStatusNotifierItem("/StatusNotifierItem")
+    items = list(props.Get("org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems"))
+    assert len(items) == 1, f"Expected 1 registered SNI item, got {items}"
+
+    pkt, _ = srv.recvfrom(65535)
+    assert len(pkt) > 10 and pkt[0] == 1, f"Unexpected tray bridge UDP packet: len={len(pkt)}"
+finally:
+    bridge.terminate()
+    try:
+        bridge.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        bridge.kill()
+        bridge.wait()
+    srv.close()
+"#;
+
+    let output = Command::new("dbus-run-session")
+        .args(["--", "python3", "-c", py_check, script_path.to_str().unwrap()])
+        .output()
+        .expect("spawn dbus-run-session (install dbus, python3-dbus, python3-gi)");
+
+    assert!(
+        output.status.success(),
+        "seam-tray-bridge.py D-Bus Introspect/SNI E2E failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// 5. 4K (3840x2160) Multi-Window HiDPI + ARGB8888 Shadow-Cropping + OpenH264 Decode E2E:
+///    Opens 4 concurrent native Wayland windows at WeChat 4.x 2x HiDPI dimensions
+///    (`1760x1280`, `1120x880`, `1446x1126`, and `932x932` with 20px transparent shadow
+///    margins -> cropped to `892x892`), verifying 2D MaxRects packs all 4 simultaneously
+///    inside `3840x2160` with zero overlap and real OpenH264 decodes every slot's pixels.
+#[test]
+fn e2e_wayland_multi_window_4k_maxrects_and_shadow_crop() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    init_crypto();
+
+    let tmp = TempDirGuard(make_temp_dir("e2e-wl-4k"));
+
+    let server = spawn_server(ServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        mode: CaptureMode::Wayland {
+            socket: None,
+            xwayland: false,
+        },
+        atlas_w: 3840,
+        atlas_h: 2160,
+        fps: 10,
+        ..ServerConfig::default()
+    })
+    .expect("spawn_server 4k wayland");
+
+    let socket_name = server
+        .wayland_socket
+        .clone()
+        .expect("server should expose wayland_socket");
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR set by server");
+    let socket_path = PathBuf::from(&runtime_dir).join(&socket_name);
+
+    let wl_stop = Arc::new(AtomicBool::new(false));
+    let wl_stop_c = wl_stop.clone();
+    let wl_tmp = tmp.0.clone();
+
+    struct WlMultiState {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        wm_base: Option<xdg_wm_base::XdgWmBase>,
+        configured_count: usize,
+    }
+    impl Dispatch<wl_registry::WlRegistry, ()> for WlMultiState {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind(name, version.min(4), qh, ()));
+                    }
+                    "wl_shm" => {
+                        state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                    }
+                    "xdg_wm_base" => {
+                        state.wm_base = Some(registry.bind(name, version.min(3), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for WlMultiState {
+        fn event(
+            _: &mut Self,
+            wm_base: &xdg_wm_base::XdgWmBase,
+            event: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for WlMultiState {
+        fn event(
+            state: &mut Self,
+            xdg_surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                xdg_surface.ack_configure(serial);
+                state.configured_count += 1;
+            }
+        }
+    }
+    delegate_noop!(WlMultiState: ignore wl_compositor::WlCompositor);
+    delegate_noop!(WlMultiState: ignore wl_surface::WlSurface);
+    delegate_noop!(WlMultiState: ignore wl_shm::WlShm);
+    delegate_noop!(WlMultiState: ignore wl_shm_pool::WlShmPool);
+    delegate_noop!(WlMultiState: ignore wl_buffer::WlBuffer);
+    delegate_noop!(WlMultiState: ignore xdg_toplevel::XdgToplevel);
+
+    let wl_thread = std::thread::Builder::new()
+        .name("e2e-wl-4k-client".into())
+        .spawn(move || {
+            let stream = UnixStream::connect(&socket_path).expect("connect wayland socket");
+            let conn = Connection::from_socket(stream).expect("wayland Connection::from_socket");
+            let display = conn.display();
+            let mut event_queue = conn.new_event_queue();
+            let qh = event_queue.handle();
+            let _registry = display.get_registry(&qh, ());
+
+            let mut state = WlMultiState {
+                compositor: None,
+                shm: None,
+                wm_base: None,
+                configured_count: 0,
+            };
+            event_queue.roundtrip(&mut state).expect("registry roundtrip");
+            let compositor = state.compositor.clone().expect("wl_compositor");
+            let shm = state.shm.clone().expect("wl_shm");
+            let wm_base = state.wm_base.clone().expect("xdg_wm_base");
+
+            let specs: &[(&str, i32, i32, i32, (u8, u8, u8))] = &[
+                ("WinMain", 1760, 1280, 0, (235, 30, 30)),
+                ("WinSub", 1120, 880, 0, (30, 225, 30)),
+                ("WinDialog", 1446, 1126, 0, (30, 40, 235)),
+                ("WinShadowPopup", 932, 932, 20, (235, 225, 25)),
+            ];
+
+            let mut windows = Vec::with_capacity(specs.len());
+            for &(title, _, _, _, _) in specs {
+                let surface = compositor.create_surface(&qh, ());
+                let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+                let toplevel = xdg_surface.get_toplevel(&qh, ());
+                toplevel.set_title(title.into());
+                surface.commit();
+                windows.push((surface, xdg_surface, toplevel));
+            }
+
+            let cfg_deadline = Instant::now() + Duration::from_secs(5);
+            while state.configured_count < specs.len() && Instant::now() < cfg_deadline {
+                event_queue.roundtrip(&mut state).expect("configure roundtrip");
+            }
+            assert!(
+                state.configured_count >= specs.len(),
+                "expected {} xdg_surface configures, got {}",
+                specs.len(),
+                state.configured_count
+            );
+
+            let mut held_buffers = Vec::with_capacity(specs.len());
+            for (idx, &(_, w, h, margin, rgb)) in specs.iter().enumerate() {
+                let buf = create_argb_shadow_shm_buffer(
+                    &shm,
+                    &qh,
+                    &wl_tmp,
+                    idx as u32,
+                    w,
+                    h,
+                    margin,
+                    rgb,
+                );
+                let surface = &windows[idx].0;
+                surface.attach(Some(&buf.1), 0, 0);
+                surface.damage_buffer(0, 0, w, h);
+                surface.commit();
+                held_buffers.push(buf);
+            }
+            let _ = conn.flush();
+
+            while !wl_stop_c.load(Ordering::SeqCst) {
+                let _ = event_queue.dispatch_pending(&mut state);
+                let _ = conn.flush();
+                std::thread::sleep(Duration::from_millis(30));
+            }
+
+            for (surface, xdg_surface, toplevel) in windows {
+                toplevel.destroy();
+                xdg_surface.destroy();
+                surface.destroy();
+            }
+            drop(held_buffers);
+            let _ = conn.flush();
+        })
+        .expect("spawn 4k wl client");
+
+    let client = ClientConnection::connect(server.addr, "127.0.0.1".parse().unwrap(), None)
+        .expect("client connect");
+
+    let mut titles_to_id: HashMap<String, u32> = HashMap::new();
+    let mut layouts: HashMap<u32, Vec<AtlasSlot>> = HashMap::new();
+    let mut verified_all = false;
+    let mut verified_shadow_crop = false;
+
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline && !verified_all {
+        match client.events.recv_timeout(Duration::from_millis(150)) {
+            Ok(ClientEvent::Control(S2C::WindowCreate(meta))) => {
+                titles_to_id.insert(meta.title, meta.win_id);
+            }
+            Ok(ClientEvent::Control(S2C::WindowUpdate(patch))) => {
+                if let Some(t) = patch.title {
+                    titles_to_id.insert(t, patch.win_id);
+                }
+            }
+            Ok(ClientEvent::Control(S2C::AtlasLayout { epoch, slots, .. })) => {
+                layouts.insert(epoch, slots);
+            }
+            Ok(ClientEvent::VideoFrame {
+                epoch: Some(ep),
+                frame,
+            }) => {
+                let (Some(&id_main), Some(&id_sub), Some(&id_dlg), Some(&id_pop)) = (
+                    titles_to_id.get("WinMain"),
+                    titles_to_id.get("WinSub"),
+                    titles_to_id.get("WinDialog"),
+                    titles_to_id.get("WinShadowPopup"),
+                ) else {
+                    continue;
+                };
+                let Some(slots) = layouts.get(&ep) else {
+                    continue;
+                };
+                let (Some(s_main), Some(s_sub), Some(s_dlg), Some(s_pop)) = (
+                    slots.iter().find(|s| s.win_id == id_main),
+                    slots.iter().find(|s| s.win_id == id_sub),
+                    slots.iter().find(|s| s.win_id == id_dlg),
+                    slots.iter().find(|s| s.win_id == id_pop),
+                ) else {
+                    continue;
+                };
+
+                // All 4 slots must fit within 3840x2160 without overlapping.
+                let four = [s_main, s_sub, s_dlg, s_pop];
+                for (i, a) in four.iter().enumerate() {
+                    assert!(
+                        (a.x as u32) + (a.w as u32) <= 3840
+                            && (a.y as u32) + (a.h as u32) <= 2160,
+                        "slot {:?} exceeds 3840x2160 atlas",
+                        a
+                    );
+                    for b in four.iter().skip(i + 1) {
+                        let overlaps = (a.x as u32) < (b.x as u32 + b.w as u32)
+                            && (a.x as u32 + a.w as u32) > (b.x as u32)
+                            && (a.y as u32) < (b.y as u32 + b.h as u32)
+                            && (a.y as u32 + a.h as u32) > (b.y as u32);
+                        assert!(!overlaps, "slots {:?} and {:?} overlap", a, b);
+                    }
+                }
+
+                // WinShadowPopup (932x932 with 20px transparent border) must crop to 892x892.
+                if s_pop.w == 892 && s_pop.h == 892 {
+                    verified_shadow_crop = true;
+                }
+
+                let (r1, g1, b1) = frame.sample_rect_avg_rgb(s_main);
+                let (r2, g2, b2) = frame.sample_rect_avg_rgb(s_sub);
+                let (r3, g3, b3) = frame.sample_rect_avg_rgb(s_dlg);
+                let (r4, g4, b4) = frame.sample_rect_avg_rgb(s_pop);
+                let main_red = r1 > g1 + 80 && r1 > b1 + 80;
+                let sub_green = g2 > r2 + 80 && g2 > b2 + 80;
+                let dlg_blue = b3 > r3 + 80 && b3 > g3 + 80;
+                let pop_yellow = r4 > b4 + 80 && g4 > b4 + 80;
+
+                if main_red && sub_green && dlg_blue && pop_yellow && verified_shadow_crop {
+                    verified_all = true;
+                }
+            }
+            Ok(ClientEvent::Disconnected) => panic!("client disconnected during 4K multi-window E2E"),
+            _ => {}
+        }
+    }
+
+    assert!(
+        verified_shadow_crop,
+        "WinShadowPopup (932x932 with 20px transparent margin) was not cropped to 892x892"
+    );
+    assert!(
+        verified_all,
+        "4K multi-window MaxRects + OpenH264 E2E did not receive all 4 decoded windows simultaneously (titles={:?})",
+        titles_to_id.keys().collect::<Vec<_>>()
+    );
+
+    wl_stop.store(true, Ordering::SeqCst);
+    let _ = wl_thread.join();
+    client.shutdown();
+    server.stop();
 }
