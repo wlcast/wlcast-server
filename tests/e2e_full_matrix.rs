@@ -504,7 +504,7 @@ fn e2e_x11_xvfb_window_pixels_icon_input_and_close() {
         &ConnectOptions {
             decoder: DecoderKind::OpenH264,
             video_output: VideoOutputMode::Decoded,
-            audio_output: AudioOutputMode::Disabled,
+            audio_output: AudioOutputMode::RawPcmu,
             ..ConnectOptions::default()
         },
     )
@@ -524,7 +524,7 @@ fn e2e_x11_xvfb_window_pixels_icon_input_and_close() {
                     target_win_id = Some(meta.win_id);
                 }
             }
-            Ok(ClientEvent::Control(S2C::WindowMetaUpdate { win_id, patch })) => {
+            Ok(ClientEvent::Control(S2C::WindowUpdate { win_id, patch })) => {
                 if patch.title.as_deref() == Some("X11 E2E Window") {
                     target_win_id = Some(win_id);
                 }
@@ -692,7 +692,7 @@ fn e2e_wayland_iroh_multi_window_resize_close_and_reconnect() {
         auth_token: Some("wrong-token".to_string()),
         decoder: DecoderKind::OpenH264,
         video_output: VideoOutputMode::Decoded,
-        audio_output: AudioOutputMode::Disabled,
+        audio_output: AudioOutputMode::RawPcmu,
         ..ConnectOptions::default()
     };
     assert!(
@@ -724,7 +724,7 @@ fn e2e_wayland_iroh_multi_window_resize_close_and_reconnect() {
         auth_token: Some(token),
         decoder: DecoderKind::OpenH264,
         video_output: VideoOutputMode::Decoded,
-        audio_output: AudioOutputMode::Disabled,
+        audio_output: AudioOutputMode::RawPcmu,
         ..ConnectOptions::default()
     };
     let conn = ClientConnection::connect_iroh(&ticket, &IrohRelayConfig::Disabled, &ok_opts)
@@ -746,7 +746,7 @@ fn e2e_wayland_iroh_multi_window_resize_close_and_reconnect() {
                     win_b = Some(meta.win_id);
                 }
             }
-            Ok(ClientEvent::Control(S2C::WindowMetaUpdate { win_id, patch })) => {
+            Ok(ClientEvent::Control(S2C::WindowUpdate { win_id, patch })) => {
                 if patch.title.as_deref() == Some("Wayland Red") {
                     win_a = Some(win_id);
                 } else if patch.title.as_deref() == Some("Wayland Blue") {
@@ -948,7 +948,7 @@ fn e2e_dual_transport_tls_webrtc_and_iroh_clipboard_bulk() {
             }),
             decoder: DecoderKind::OpenH264,
             video_output: VideoOutputMode::Decoded,
-            audio_output: AudioOutputMode::Disabled,
+            audio_output: AudioOutputMode::RawPcmu,
             ..ConnectOptions::default()
         },
     )
@@ -962,7 +962,7 @@ fn e2e_dual_transport_tls_webrtc_and_iroh_clipboard_bulk() {
             auth_token: Some(token),
             decoder: DecoderKind::OpenH264,
             video_output: VideoOutputMode::Decoded,
-            audio_output: AudioOutputMode::Disabled,
+            audio_output: AudioOutputMode::RawPcmu,
             ..ConnectOptions::default()
         },
     )
