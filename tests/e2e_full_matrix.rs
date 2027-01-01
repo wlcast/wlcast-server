@@ -222,7 +222,9 @@ fn create_solid_shm_buffer(
 ) -> (wl_shm_pool::WlShmPool, wl_buffer::WlBuffer) {
     let stride = w * 4;
     let byte_len = (stride * h) as usize;
-    let path = tmp_dir.join(format!("shm-{seq}.bin"));
+    static SHM_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let file_id = SHM_FILE_ID.fetch_add(1, Ordering::Relaxed);
+    let path = tmp_dir.join(format!("shm-{file_id}-{seq}.bin"));
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -916,12 +918,19 @@ fn e2e_wayland_iroh_multi_window_resize_close_and_reconnect() {
     server.stop();
 }
 
-/// 3. Dual-Transport (TLS WebRTC + iroh QUIC simultaneously) + Clipboard Text & Bulk PNG E2E.
+/// 3. Dual-Transport (TLS WebRTC + iroh QUIC simultaneously) + Multi-Chunk Bulk Transfer E2E.
+///
+/// Runs a real Wayland compositor server exposing both HTTPS+WebRTC (self-signed TLS + Bearer
+/// token) and iroh QUIC simultaneously, connects two clients at once, verifies live H.264 video
+/// + Pong on both transports, and verifies multi-chunk `BulkKind::FileDrop` payloads (96 KiB
+/// each) sent over BOTH WebRTC and iroh are reassembled byte-for-byte on the server.
 #[test]
-fn e2e_dual_transport_tls_webrtc_and_iroh_clipboard_bulk() {
+fn e2e_dual_transport_tls_webrtc_and_iroh_bulk_transfer() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     init_crypto();
 
+    let tmp = TempDir::new("dual-transport-bulk");
+    let socket_name = format!("wlcast-e2e-dual-{}", std::process::id());
     let token = "dual-transport-token".to_string();
     let server = spawn_server(ServerConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -935,19 +944,43 @@ fn e2e_dual_transport_tls_webrtc_and_iroh_clipboard_bulk() {
             relay: IrohRelayConfig::Disabled,
             key_path: None,
         }),
-        mode: CaptureMode::Demo,
+        mode: CaptureMode::Wayland {
+            socket_name: Some(socket_name.clone()),
+            xdg_runtime_dir: Some(tmp.0.clone()),
+            enable_xwayland: false,
+            spawn_command: None,
+        },
         atlas_w: 640,
         atlas_h: 360,
         fps: 15,
         bitrate_bps: 800_000,
         ..ServerConfig::default()
     })
-    .expect("spawn dual-transport server");
+    .expect("spawn dual-transport Wayland server");
 
     let ticket = server
         .iroh_ticket
         .clone()
         .expect("dual-transport server must expose iroh_ticket");
+
+    let socket_path = tmp.0.join(&socket_name);
+    let sock_deadline = Instant::now() + Duration::from_secs(10);
+    while !socket_path.exists() && Instant::now() < sock_deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(socket_path.exists(), "Wayland socket did not appear");
+
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let join_win = spawn_wayland_color_window(
+        tmp.0.clone(),
+        socket_name,
+        tmp.0.clone(),
+        "Dual Transport Window",
+        240,
+        160,
+        (200, 120, 40),
+        cmd_rx,
+    );
 
     // 1) Connect WebRTC + TLS + Bearer auth client.
     let webrtc_conn = ClientConnection::connect_with_options(
@@ -982,30 +1015,66 @@ fn e2e_dual_transport_tls_webrtc_and_iroh_clipboard_bulk() {
     )
     .expect("connect iroh client concurrently");
 
-    // Exercise clipboard text + chunked PNG bulk transfer on both transports and verify Pong + frames.
-    const MINI_PNG: &[u8] = &[
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
-        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x50,
-        0x4a, 0x7b, 0xf7, 0x1f, 0x00, 0x04, 0x9a, 0x02, 0x76, 0xa6, 0x9e, 0xf4, 0x43, 0x00, 0x00,
-        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-    ];
+    // Unique transfer IDs so concurrent runs never collide in /tmp/seam-drops.
+    let base_id = ((std::process::id() as u64) << 16)
+        ^ (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos() as u64);
+    let webrtc_tid = base_id.wrapping_add(1);
+    let iroh_tid = base_id.wrapping_add(2);
 
-    for (conn, ping_seq) in [(&webrtc_conn, 101u64), (&iroh_conn, 202u64)] {
-        conn.send(C2S::ClipboardUpdate {
-            text: format!("wlcast e2e clipboard {ping_seq}"),
-        });
-        for chunk in split_bulk_c2s(1, BulkKind::ClipboardImagePng, 0, "clip.png", MINI_PNG) {
-            conn.send(chunk);
+    struct DropDirGuard(PathBuf);
+    impl Drop for DropDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
-        conn.send(C2S::Ping { seq: ping_seq });
     }
+    let webrtc_drop_dir = DropDirGuard(PathBuf::from(format!("/tmp/seam-drops/{webrtc_tid}")));
+    let iroh_drop_dir = DropDirGuard(PathBuf::from(format!("/tmp/seam-drops/{iroh_tid}")));
+    let webrtc_drop_path = webrtc_drop_dir.0.join("webrtc-drop.bin");
+    let iroh_drop_path = iroh_drop_dir.0.join("iroh-drop.bin");
 
-    let mut webrtc_ok = (false, false); // (pong, frame)
-    let mut iroh_ok = (false, false);
+    // 96 KiB deterministic payloads (forces multi-chunk splitting + reassembly).
+    let webrtc_payload: Vec<u8> = (0..(96 * 1024))
+        .map(|i| ((i * 31 + 7) & 0xff) as u8)
+        .collect();
+    let iroh_payload: Vec<u8> = (0..(96 * 1024))
+        .map(|i| ((i * 17 + 131) & 0xff) as u8)
+        .collect();
+
+    for chunk in split_bulk_c2s(
+        webrtc_tid,
+        BulkKind::FileDrop,
+        0,
+        "webrtc-drop.bin",
+        &webrtc_payload,
+    ) {
+        webrtc_conn.send(chunk);
+    }
+    webrtc_conn.send(C2S::Ping { seq: 101 });
+
+    for chunk in split_bulk_c2s(
+        iroh_tid,
+        BulkKind::FileDrop,
+        0,
+        "iroh-drop.bin",
+        &iroh_payload,
+    ) {
+        iroh_conn.send(chunk);
+    }
+    iroh_conn.send(C2S::Ping { seq: 202 });
+
+    let mut webrtc_ok = (false, false, false); // (pong, frame, bulk_on_disk)
+    let mut iroh_ok = (false, false, false);
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline
-        && !(webrtc_ok.0 && webrtc_ok.1 && iroh_ok.0 && iroh_ok.1)
+        && !(webrtc_ok.0
+            && webrtc_ok.1
+            && webrtc_ok.2
+            && iroh_ok.0
+            && iroh_ok.1
+            && iroh_ok.2)
     {
         while let Ok(ev) = webrtc_conn.events.try_recv() {
             match ev {
@@ -1031,19 +1100,27 @@ fn e2e_dual_transport_tls_webrtc_and_iroh_clipboard_bulk() {
                 _ => {}
             }
         }
+        if !webrtc_ok.2 && fs::read(&webrtc_drop_path).ok().as_deref() == Some(&webrtc_payload) {
+            webrtc_ok.2 = true;
+        }
+        if !iroh_ok.2 && fs::read(&iroh_drop_path).ok().as_deref() == Some(&iroh_payload) {
+            iroh_ok.2 = true;
+        }
         std::thread::sleep(Duration::from_millis(30));
     }
 
     assert!(
-        webrtc_ok.0 && webrtc_ok.1,
-        "WebRTC+TLS client failed dual-transport check: {webrtc_ok:?}"
+        webrtc_ok.0 && webrtc_ok.1 && webrtc_ok.2,
+        "WebRTC+TLS client failed dual-transport bulk check (pong, frame, bulk): {webrtc_ok:?}"
     );
     assert!(
-        iroh_ok.0 && iroh_ok.1,
-        "iroh QUIC client failed dual-transport check: {iroh_ok:?}"
+        iroh_ok.0 && iroh_ok.1 && iroh_ok.2,
+        "iroh QUIC client failed dual-transport bulk check (pong, frame, bulk): {iroh_ok:?}"
     );
 
+    let _ = cmd_tx.send(WlClientCmd::Exit);
     drop(webrtc_conn);
     drop(iroh_conn);
+    let _ = join_win.join();
     server.stop();
 }
