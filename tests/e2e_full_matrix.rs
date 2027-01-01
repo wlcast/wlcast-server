@@ -1009,6 +1009,51 @@ fn e2e_dual_transport_tls_webrtc_and_iroh_bulk_transfer() {
     )
     .expect("connect iroh client concurrently");
 
+    // Wait until BOTH transports have opened their control channel (proved by receiving an
+    // initial WindowCreate / AtlasLayout control message) before sending Ping and multi-chunk
+    // bulk transfers — WebRTC connect_with_options returns after SDP exchange while SCTP is
+    // still completing its handshake.
+    let mut webrtc_ready = false;
+    let mut iroh_ready = false;
+    let mut webrtc_ok = (false, false, false); // (pong, frame, bulk_on_disk)
+    let mut iroh_ok = (false, false, false);
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < ready_deadline && !(webrtc_ready && iroh_ready) {
+        while let Ok(ev) = webrtc_conn.events.try_recv() {
+            match ev {
+                ClientEvent::Control(S2C::WindowCreate { .. } | S2C::AtlasLayout { .. }) => {
+                    webrtc_ready = true;
+                }
+                ClientEvent::VideoFrame { frame, .. } => {
+                    assert_eq!(frame.width, 640);
+                    assert_eq!(frame.height, 360);
+                    webrtc_ok.1 = true;
+                }
+                ClientEvent::Disconnected => panic!("webrtc client disconnected during handshake"),
+                _ => {}
+            }
+        }
+        while let Ok(ev) = iroh_conn.events.try_recv() {
+            match ev {
+                ClientEvent::Control(S2C::WindowCreate { .. } | S2C::AtlasLayout { .. }) => {
+                    iroh_ready = true;
+                }
+                ClientEvent::VideoFrame { frame, .. } => {
+                    assert_eq!(frame.width, 640);
+                    assert_eq!(frame.height, 360);
+                    iroh_ok.1 = true;
+                }
+                ClientEvent::Disconnected => panic!("iroh client disconnected during handshake"),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        webrtc_ready && iroh_ready,
+        "dual-transport control channels did not open (webrtc={webrtc_ready}, iroh={iroh_ready})"
+    );
+
     // Unique transfer IDs so concurrent runs never collide in /tmp/seam-drops.
     let base_id = (std::process::id().wrapping_shl(12))
         ^ SystemTime::now()
@@ -1059,8 +1104,6 @@ fn e2e_dual_transport_tls_webrtc_and_iroh_bulk_transfer() {
     }
     iroh_conn.send(C2S::Ping { seq: 202 });
 
-    let mut webrtc_ok = (false, false, false); // (pong, frame, bulk_on_disk)
-    let mut iroh_ok = (false, false, false);
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline
         && !(webrtc_ok.0
