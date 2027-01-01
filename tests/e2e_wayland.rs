@@ -1415,6 +1415,42 @@ env = os.environ.copy()
 env["SEAM_TRAY_SERVER_ADDR"] = f"127.0.0.1:{srv_port}"
 env["SEAM_TRAY_LISTEN_ADDR"] = f"127.0.0.1:{lst_port}"
 
+class DummyDbusMenu(dbus.service.Object):
+    def __init__(self, bus):
+        super().__init__(bus, "/MenuBar")
+        self.clicked = []
+
+    @dbus.service.method("com.canonical.dbusmenu", in_signature="iias", out_signature="u(ia{sv}av)")
+    def GetLayout(self, _parent_id, _depth, _props):
+        child = dbus.Struct(
+            (
+                dbus.Int32(42),
+                dbus.Dictionary(
+                    {
+                        "label": dbus.String("退出微信"),
+                        "enabled": dbus.Boolean(True),
+                        "visible": dbus.Boolean(True),
+                    },
+                    signature="sv",
+                ),
+                dbus.Array([], signature="v"),
+            ),
+            signature=None,
+        )
+        root = dbus.Struct(
+            (
+                dbus.Int32(0),
+                dbus.Dictionary({}, signature="sv"),
+                dbus.Array([child], signature="v"),
+            ),
+            signature=None,
+        )
+        return (dbus.UInt32(1), root)
+
+    @dbus.service.method("com.canonical.dbusmenu", in_signature="isvu", out_signature="")
+    def Event(self, item_id, event_id, _data, _timestamp):
+        self.clicked.append((int(item_id), str(event_id)))
+
 class DummySniItem(dbus.service.Object):
     def __init__(self, bus):
         super().__init__(bus, "/StatusNotifierItem")
@@ -1424,6 +1460,7 @@ class DummySniItem(dbus.service.Object):
         return {
             "Id": dbus.String("e2e-wechat"),
             "Title": dbus.String("WeChat E2E"),
+            "Menu": dbus.ObjectPath("/MenuBar"),
             "IconPixmap": dbus.Array([(1, 1, dbus.ByteArray(b"\xff\x07\xc1\x60"))], signature="(iiay)"),
         }
 
@@ -1431,6 +1468,7 @@ bridge = subprocess.Popen([sys.executable, script], env=env)
 try:
     bus = dbus.SessionBus()
     _item = DummySniItem(bus)
+    _menu = DummyDbusMenu(bus)
     watcher = None
     for _ in range(50):
         try:
@@ -1453,7 +1491,7 @@ try:
     assert bool(props.Get("org.kde.StatusNotifierWatcher", "IsStatusNotifierHostRegistered")) is True
 
     # Call RegisterStatusNotifierItem asynchronously while pumping GLib.MainLoop so
-    # DummySniItem.GetAll can answer seam-tray-bridge.py's callback without deadlocking.
+    # DummySniItem.GetAll and DummyDbusMenu.GetLayout can answer without deadlocking.
     loop = GLib.MainLoop()
     reg_err = []
     def on_ok():
@@ -1469,9 +1507,36 @@ try:
 
     items = list(props.Get("org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems"))
     assert len(items) == 1, f"Expected 1 registered SNI item, got {items}"
+    reg_key = str(items[0])
 
-    pkt, _ = srv.recvfrom(65535)
-    assert len(pkt) > 10 and pkt[0] == 1 and b"WeChat E2E" in pkt, f"Unexpected tray bridge UDP packet: len={len(pkt)}"
+    # Expect both type=1 TrayUpdate ("WeChat E2E") and type=3 TrayMenuUpdate ("退出微信").
+    got_upsert = False
+    got_menu = False
+    for _ in range(4):
+        if got_upsert and got_menu:
+            break
+        pkt, _ = srv.recvfrom(65535)
+        if len(pkt) > 10 and pkt[0] == 1 and b"WeChat E2E" in pkt:
+            got_upsert = True
+        elif len(pkt) > 5 and pkt[0] == 3 and "退出微信".encode("utf-8") in pkt:
+            got_menu = True
+    assert got_upsert, "Did not receive type=1 TrayUpdate UDP packet"
+    assert got_menu, "Did not receive type=3 TrayMenuUpdate UDP packet with dbusmenu label"
+
+    # Send menu_click over UDP and verify DummyDbusMenu.Event(42, "clicked") fires.
+    ctrl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ctrl.sendto(f"menu_click\t{reg_key}\t42".encode("utf-8"), ("127.0.0.1", lst_port))
+    ctrl.close()
+    click_loop = GLib.MainLoop()
+    def check_clicked():
+        if _menu.clicked:
+            click_loop.quit()
+            return False
+        return True
+    GLib.timeout_add(50, check_clicked)
+    GLib.timeout_add_seconds(5, lambda: (click_loop.quit(), False)[-1])
+    click_loop.run()
+    assert (42, "clicked") in _menu.clicked, f"Expected dbusmenu Event(42, 'clicked'), got {_menu.clicked}"
 finally:
     bridge.terminate()
     try:
@@ -1784,6 +1849,432 @@ fn e2e_wayland_multi_window_4k_maxrects_and_shadow_crop() {
         verified_all,
         "4K multi-window MaxRects + OpenH264 E2E did not receive all 4 decoded windows simultaneously (titles={:?})",
         titles_to_id.keys().collect::<Vec<_>>()
+    );
+
+    wl_stop.store(true, Ordering::SeqCst);
+    let _ = wl_thread.join();
+    client.shutdown();
+    server.stop();
+}
+
+/// 6. Wayland `zwp_text_input_v3` Chinese IME + Shadow-Cropped Click Offset + Burst Input E2E:
+///    - Opens an ARGB8888 `xdg_toplevel` (`340x240` with 20px transparent border -> cropped `300x200`).
+///    - Sends `C2S::PointerMove(50, 60)` + click -> asserts `wl_pointer` receives `(70.0, 80.0)`
+///      (proving shadow-crop origin offset is added back to pointer coordinates).
+///    - Sends `C2S::ImeCommit("你好世界")` -> asserts `zwp_text_input_v3` receives `"你好世界"`.
+///    - Sends a tight burst of 120 `C2S::PointerMove` + final click -> asserts WebRTC DTLS RX
+///      stays connected (no queue-30 overflow disconnect) and the final click arrives.
+#[test]
+fn e2e_wayland_ime_v3_burst_input_and_shadow_click_offset() {
+    use wayland_client::protocol::{wl_pointer, wl_seat};
+    use wayland_protocols::wp::text_input::zv3::client::{
+        zwp_text_input_manager_v3, zwp_text_input_v3,
+    };
+
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    init_crypto();
+
+    let tmp = TempDirGuard(make_temp_dir("e2e-wl-ime-burst"));
+
+    let server = spawn_server(ServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        mode: CaptureMode::Wayland {
+            socket: None,
+            xwayland: false,
+        },
+        atlas_w: 1280,
+        atlas_h: 800,
+        fps: 15,
+        ..ServerConfig::default()
+    })
+    .expect("spawn_server wayland ime+burst");
+
+    let socket_name = server
+        .wayland_socket
+        .clone()
+        .expect("server should expose wayland_socket");
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR set by server");
+    let socket_path = PathBuf::from(&runtime_dir).join(&socket_name);
+
+    let wl_stop = Arc::new(AtomicBool::new(false));
+    let wl_stop_c = wl_stop.clone();
+    let wl_tmp = tmp.0.clone();
+
+    let motions = Arc::new(Mutex::new(Vec::<(f64, f64)>::new()));
+    let buttons = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+    let committed_ime = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let motions_c = motions.clone();
+    let buttons_c = buttons.clone();
+    let committed_ime_c = committed_ime.clone();
+
+    struct WlInputState {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        wm_base: Option<xdg_wm_base::XdgWmBase>,
+        seat: Option<wl_seat::WlSeat>,
+        text_input_mgr: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
+        configured: bool,
+        pending_commit: Option<String>,
+        motions: Arc<Mutex<Vec<(f64, f64)>>>,
+        buttons: Arc<Mutex<Vec<(u32, u32)>>>,
+        committed_ime: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for WlInputState {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind(name, version.min(4), qh, ()));
+                    }
+                    "wl_shm" => {
+                        state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                    }
+                    "xdg_wm_base" => {
+                        state.wm_base = Some(registry.bind(name, version.min(3), qh, ()));
+                    }
+                    "wl_seat" => {
+                        state.seat = Some(registry.bind(name, version.min(5), qh, ()));
+                    }
+                    "zwp_text_input_manager_v3" => {
+                        state.text_input_mgr =
+                            Some(registry.bind(name, version.min(1), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for WlInputState {
+        fn event(
+            _: &mut Self,
+            wm_base: &xdg_wm_base::XdgWmBase,
+            event: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for WlInputState {
+        fn event(
+            state: &mut Self,
+            xdg_surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                xdg_surface.ack_configure(serial);
+                state.configured = true;
+            }
+        }
+    }
+    impl Dispatch<wl_pointer::WlPointer, ()> for WlInputState {
+        fn event(
+            state: &mut Self,
+            _: &wl_pointer::WlPointer,
+            event: wl_pointer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                wl_pointer::Event::Enter {
+                    surface_x,
+                    surface_y,
+                    ..
+                }
+                | wl_pointer::Event::Motion {
+                    surface_x,
+                    surface_y,
+                    ..
+                } => {
+                    state.motions.lock().unwrap().push((surface_x, surface_y));
+                }
+                wl_pointer::Event::Button {
+                    button,
+                    state: btn_state,
+                    ..
+                } => {
+                    let st = match btn_state {
+                        wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed) => 1,
+                        _ => 0,
+                    };
+                    state.buttons.lock().unwrap().push((button, st));
+                }
+                _ => {}
+            }
+        }
+    }
+    impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WlInputState {
+        fn event(
+            state: &mut Self,
+            _: &zwp_text_input_v3::ZwpTextInputV3,
+            event: zwp_text_input_v3::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                zwp_text_input_v3::Event::CommitString { text } => {
+                    state.pending_commit = text;
+                }
+                zwp_text_input_v3::Event::Done { .. } => {
+                    if let Some(txt) = state.pending_commit.take() {
+                        state.committed_ime.lock().unwrap().push(txt);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    delegate_noop!(WlInputState: ignore wl_compositor::WlCompositor);
+    delegate_noop!(WlInputState: ignore wl_surface::WlSurface);
+    delegate_noop!(WlInputState: ignore wl_shm::WlShm);
+    delegate_noop!(WlInputState: ignore wl_shm_pool::WlShmPool);
+    delegate_noop!(WlInputState: ignore wl_buffer::WlBuffer);
+    delegate_noop!(WlInputState: ignore xdg_toplevel::XdgToplevel);
+    delegate_noop!(WlInputState: ignore wl_seat::WlSeat);
+    delegate_noop!(WlInputState: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);
+
+    let wl_thread = std::thread::Builder::new()
+        .name("e2e-wl-ime-burst-client".into())
+        .spawn(move || {
+            let stream = UnixStream::connect(&socket_path).expect("connect wayland socket");
+            let conn = Connection::from_socket(stream).expect("wayland Connection::from_socket");
+            let display = conn.display();
+            let mut event_queue = conn.new_event_queue();
+            let qh = event_queue.handle();
+            let _registry = display.get_registry(&qh, ());
+
+            let mut state = WlInputState {
+                compositor: None,
+                shm: None,
+                wm_base: None,
+                seat: None,
+                text_input_mgr: None,
+                configured: false,
+                pending_commit: None,
+                motions: motions_c,
+                buttons: buttons_c,
+                committed_ime: committed_ime_c,
+            };
+            event_queue.roundtrip(&mut state).expect("registry roundtrip");
+            let compositor = state.compositor.clone().expect("wl_compositor");
+            let shm = state.shm.clone().expect("wl_shm");
+            let wm_base = state.wm_base.clone().expect("xdg_wm_base");
+            let seat = state.seat.clone().expect("wl_seat");
+            let ti_mgr = state
+                .text_input_mgr
+                .clone()
+                .expect("zwp_text_input_manager_v3 global must be advertised");
+
+            let _pointer = seat.get_pointer(&qh, ());
+            let text_input = ti_mgr.get_text_input(&seat, &qh, ());
+
+            let surface = compositor.create_surface(&qh, ());
+            let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+            let toplevel = xdg_surface.get_toplevel(&qh, ());
+            toplevel.set_title("Seam IME Shadow Burst".into());
+            surface.commit();
+
+            let cfg_deadline = Instant::now() + Duration::from_secs(5);
+            while !state.configured && Instant::now() < cfg_deadline {
+                event_queue.roundtrip(&mut state).expect("configure roundtrip");
+            }
+            assert!(state.configured, "xdg_surface never configured");
+
+            // 340x240 ARGB8888 with 20px transparent outer shadow -> cropped to 300x200 at origin (20, 20).
+            let _held_buf = create_argb_shadow_shm_buffer(
+                &shm,
+                &qh,
+                &wl_tmp,
+                0,
+                340,
+                240,
+                20,
+                (40, 180, 230),
+            );
+            surface.attach(Some(&_held_buf.1), 0, 0);
+            surface.damage_buffer(0, 0, 340, 240);
+            surface.commit();
+
+            text_input.enable();
+            text_input.commit();
+            let _ = conn.flush();
+
+            while !wl_stop_c.load(Ordering::SeqCst) {
+                let _ = event_queue.dispatch_pending(&mut state);
+                let _ = conn.flush();
+                if let Some(guard) = conn.prepare_read() {
+                    let mut pfd = libc::pollfd {
+                        fd: guard.connection_fd().as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
+                    if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                        let _ = guard.read();
+                    }
+                }
+                let _ = event_queue.dispatch_pending(&mut state);
+            }
+
+            text_input.destroy();
+            toplevel.destroy();
+            xdg_surface.destroy();
+            surface.destroy();
+            let _ = conn.flush();
+        })
+        .expect("spawn ime+burst wl client");
+
+    let client = ClientConnection::connect(server.addr, "127.0.0.1".parse().unwrap(), None)
+        .expect("client connect");
+
+    let mut target_win_id: Option<u32> = None;
+    let mut cropped_ready = false;
+    let ready_deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < ready_deadline && !(target_win_id.is_some() && cropped_ready) {
+        match client.events.recv_timeout(Duration::from_millis(100)) {
+            Ok(ClientEvent::Control(S2C::WindowCreate(meta))) => {
+                if meta.title == "Seam IME Shadow Burst" {
+                    target_win_id = Some(meta.win_id);
+                }
+            }
+            Ok(ClientEvent::Control(S2C::AtlasLayout { slots, .. })) => {
+                if let Some(wid) = target_win_id {
+                    if slots.iter().any(|s| s.win_id == wid && s.w == 300 && s.h == 200) {
+                        cropped_ready = true;
+                    }
+                }
+            }
+            Ok(ClientEvent::Disconnected) => panic!("client disconnected before ready"),
+            _ => {}
+        }
+    }
+    let win_id = target_win_id.expect("did not receive WindowCreate");
+    assert!(cropped_ready, "shadow-cropped 300x200 AtlasSlot did not arrive");
+
+    // 1) Shadow-crop pointer offset: sending (50, 60) must land at (70, 80) on the Wayland surface.
+    client.send(C2S::PointerMove {
+        win_id,
+        x: 50.0,
+        y: 60.0,
+    });
+    client.send(C2S::PointerButton {
+        win_id,
+        button: 0x110, // BTN_LEFT
+        pressed: true,
+    });
+    client.send(C2S::PointerButton {
+        win_id,
+        button: 0x110,
+        pressed: false,
+    });
+
+    let click_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < click_deadline {
+        let got_motion = motions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(mx, my)| (mx - 70.0).abs() < 1.5 && (my - 80.0).abs() < 1.5);
+        let got_btn = buttons.lock().unwrap().iter().any(|&(b, s)| b == 0x110 && s == 1);
+        if got_motion && got_btn {
+            break;
+        }
+        let _ = client.events.recv_timeout(Duration::from_millis(50));
+    }
+    assert!(
+        motions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(mx, my)| (mx - 70.0).abs() < 1.5 && (my - 80.0).abs() < 1.5),
+        "Wayland pointer did not receive shadow-offset coordinates (70, 80); got {:?}",
+        *motions.lock().unwrap()
+    );
+    assert!(
+        buttons.lock().unwrap().iter().any(|&(b, s)| b == 0x110 && s == 1),
+        "Wayland pointer did not receive BTN_LEFT press"
+    );
+
+    // 2) Chinese IME commit over zwp_text_input_v3.
+    client.send(C2S::ImeCommit {
+        win_id,
+        text: "你好世界".into(),
+    });
+    let ime_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < ime_deadline {
+        if committed_ime.lock().unwrap().iter().any(|s| s == "你好世界") {
+            break;
+        }
+        let _ = client.events.recv_timeout(Duration::from_millis(50));
+    }
+    assert!(
+        committed_ime.lock().unwrap().iter().any(|s| s == "你好世界"),
+        "zwp_text_input_v3 did not receive Chinese commit_string '你好世界'; got {:?}",
+        *committed_ime.lock().unwrap()
+    );
+
+    // 3) Burst 120 rapid PointerMove packets + final right-click (BTN_RIGHT = 0x111):
+    //    Verifies DTLS RX queue does not overflow/disconnect under >30-packet UDP bursts.
+    for i in 0..120u32 {
+        client.send(C2S::PointerMove {
+            win_id,
+            x: 10.0 + (i as f32),
+            y: 90.0,
+        });
+    }
+    client.send(C2S::PointerButton {
+        win_id,
+        button: 0x111, // BTN_RIGHT
+        pressed: true,
+    });
+    client.send(C2S::PointerButton {
+        win_id,
+        button: 0x111,
+        pressed: false,
+    });
+
+    let burst_deadline = Instant::now() + Duration::from_secs(5);
+    let mut disconnected = false;
+    while Instant::now() < burst_deadline {
+        if buttons.lock().unwrap().iter().any(|&(b, s)| b == 0x111 && s == 1) {
+            break;
+        }
+        if let Ok(ClientEvent::Disconnected) = client.events.recv_timeout(Duration::from_millis(50))
+        {
+            disconnected = true;
+            break;
+        }
+    }
+    assert!(
+        !disconnected,
+        "WebRTC session disconnected during 120-packet input burst (DTLS RX overflow?)"
+    );
+    assert!(
+        buttons.lock().unwrap().iter().any(|&(b, s)| b == 0x111 && s == 1),
+        "final BTN_RIGHT click after 120-packet burst was lost"
     );
 
     wl_stop.store(true, Ordering::SeqCst);
