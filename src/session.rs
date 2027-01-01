@@ -301,6 +301,9 @@ impl ServerTransport for WebRtcServerTransport {
         let mut events = Vec::new();
 
         // 1. Drain any queued inbound UDP packets non-blockingly first.
+        // Drain str0m/dimpl after each inbound packet because dimpl's DTLS RX
+        // queue has a small fixed capacity (30 records); batching 64 packets
+        // before draining overflows the queue and tears down the session.
         let _ = self.socket.set_nonblocking(true);
         for _ in 0..64 {
             match self.socket.recv_from(&mut self.buf) {
@@ -316,8 +319,13 @@ impl ServerTransport for WebRtcServerTransport {
                             },
                         );
                         if let Err(e) = self.rtc.handle_input(input) {
+                            let _ = self.socket.set_nonblocking(false);
                             tracing::error!("rtc receive error: {e}");
                             events.push(ServerTransportEvent::Disconnected);
+                            return events;
+                        }
+                        if self.drain_rtc(&mut events).is_err() {
+                            let _ = self.socket.set_nonblocking(false);
                             return events;
                         }
                     }
@@ -325,6 +333,7 @@ impl ServerTransport for WebRtcServerTransport {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
+                    let _ = self.socket.set_nonblocking(false);
                     tracing::error!("udp recv error: {e}");
                     events.push(ServerTransportEvent::Disconnected);
                     return events;

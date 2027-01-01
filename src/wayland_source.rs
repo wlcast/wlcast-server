@@ -863,9 +863,9 @@ mod imp {
     }
 
     /// Trim outer transparent / soft drop-shadow borders (`alpha < 128`) from an ARGB
-    /// popup surface that did not exclude its shadow via `xdg_surface.set_window_geometry`.
-    /// Prevents opaque H.264 atlas frames from rendering transparent shadow margins as thick
-    /// solid-black borders around context menus.
+    /// surface (popup or frameless translucent toplevel dialog) that did not exclude its
+    /// shadow via `xdg_surface.set_window_geometry`. Prevents opaque H.264 atlas frames
+    /// from rendering transparent shadow margins as thick solid-black borders.
     fn crop_rgba_alpha_shadow_margin(
         rgba: Vec<u8>,
         buf_w: u16,
@@ -877,6 +877,29 @@ mod imp {
         let bw = buf_w as usize;
         let bh = buf_h as usize;
         if bw == 0 || bh == 0 || rgba.len() < bw * bh * 4 {
+            return (buf_w, buf_h, rgba, (0, 0));
+        }
+        // Fast path for normal opaque windows: if two opposite corners are opaque,
+        // the tight bounding box is guaranteed to be the full buffer.
+        let top_left_opaque = rgba[3] >= ALPHA_THRESHOLD;
+        let bottom_right_opaque = rgba[((bh - 1) * bw + (bw - 1)) * 4 + 3] >= ALPHA_THRESHOLD;
+        if top_left_opaque && bottom_right_opaque {
+            return (buf_w, buf_h, rgba, (0, 0));
+        }
+        let top_right_opaque = rgba[(bw - 1) * 4 + 3] >= ALPHA_THRESHOLD;
+        let bottom_left_opaque = rgba[((bh - 1) * bw) * 4 + 3] >= ALPHA_THRESHOLD;
+        if top_right_opaque && bottom_left_opaque {
+            return (buf_w, buf_h, rgba, (0, 0));
+        }
+        // Second fast path: check the 4 outer edges before scanning the interior.
+        let top_edge_opaque = (0..bw).any(|x| rgba[x * 4 + 3] >= ALPHA_THRESHOLD);
+        let bottom_row_off = (bh - 1) * bw * 4;
+        let bottom_edge_opaque =
+            (0..bw).any(|x| rgba[bottom_row_off + x * 4 + 3] >= ALPHA_THRESHOLD);
+        let left_edge_opaque = (0..bh).any(|y| rgba[y * bw * 4 + 3] >= ALPHA_THRESHOLD);
+        let right_edge_opaque =
+            (0..bh).any(|y| rgba[(y * bw + (bw - 1)) * 4 + 3] >= ALPHA_THRESHOLD);
+        if top_edge_opaque && bottom_edge_opaque && left_edge_opaque && right_edge_opaque {
             return (buf_w, buf_h, rgba, (0, 0));
         }
         let mut min_x = bw;
@@ -1590,7 +1613,7 @@ mod imp {
                 .xdg_surfaces
                 .get(&xdg_id)
                 .is_some_and(|xs| matches!(xs.role, XdgRole::Popup { .. }));
-            let (mut w, mut h, mut rgba, mut geom_origin) = crop_rgba_to_window_geometry(
+            let (geom_w, geom_h, rgba, geom_origin) = crop_rgba_to_window_geometry(
                 raw_rgba,
                 raw_w,
                 raw_h,
@@ -1598,19 +1621,13 @@ mod imp {
                 scale_y,
                 active_geometry,
             );
-            let mut popup_alpha_origin = (0i32, 0i32);
-            if is_popup {
-                let (cw, ch, cropped, alpha_origin) =
-                    crop_rgba_alpha_shadow_margin(rgba, w, h, scale_x, scale_y);
-                w = cw;
-                h = ch;
-                rgba = cropped;
-                popup_alpha_origin = alpha_origin;
-                geom_origin = (
-                    geom_origin.0.saturating_add(alpha_origin.0),
-                    geom_origin.1.saturating_add(alpha_origin.1),
-                );
-            }
+            let (w, h, rgba, alpha_origin) =
+                crop_rgba_alpha_shadow_margin(rgba, geom_w, geom_h, scale_x, scale_y);
+            let popup_alpha_origin = if is_popup { alpha_origin } else { (0, 0) };
+            let geom_origin = (
+                geom_origin.0.saturating_add(alpha_origin.0),
+                geom_origin.1.saturating_add(alpha_origin.1),
+            );
             if let Some(xs) = self.xdg_surfaces.get_mut(&xdg_id) {
                 xs.effective_geom_origin = geom_origin;
             }
@@ -1628,10 +1645,10 @@ mod imp {
                         decoration_mode,
                         ..
                     } => {
-                        *last_w = ((w as f32) / scale_x)
+                        *last_w = ((geom_w as f32) / scale_x)
                             .round()
                             .clamp(1.0, u16::MAX as f32) as u16;
-                        *last_h = ((h as f32) / scale_y)
+                        *last_h = ((geom_h as f32) / scale_y)
                             .round()
                             .clamp(1.0, u16::MAX as f32) as u16;
                         let decorated = toplevel_is_decorated(*decoration_mode);
@@ -3352,6 +3369,10 @@ xkb_symbols "(unnamed)" {
         ) {
             if let zwp_text_input_manager_v3::Request::GetTextInput { id, .. } = request {
                 let ti = data_init.init(id, ());
+                tracing::info!(
+                    "wayland client registered zwp_text_input_v3 (focused_win={:?})",
+                    state.focused_win
+                );
                 let mut entered_surface = None;
                 if let Some(wid) = state.focused_win {
                     if let Some(surf) = state.surface_for_win(wid) {
@@ -5344,6 +5365,16 @@ xkb_symbols "(unnamed)" {
             let (ow, oh, oout, oorigin) =
                 crop_rgba_alpha_shadow_margin(opaque, 4, 3, 1.0, 1.0);
             assert_eq!((ow, oh, oorigin, oout.len()), (4, 3, (0, 0), 4 * 3 * 4));
+
+            // Rounded-corner window (4 corners transparent, all 4 edges touch opaque body)
+            // keeps the full buffer via the edge fast path.
+            let mut rounded = vec![255u8; 4 * 4 * 4];
+            for (cx, cy) in [(0, 0), (3, 0), (0, 3), (3, 3)] {
+                rounded[(cy * 4 + cx) * 4 + 3] = 0;
+            }
+            let (rw, rh, rout, rorigin) =
+                crop_rgba_alpha_shadow_margin(rounded, 4, 4, 1.0, 1.0);
+            assert_eq!((rw, rh, rorigin, rout.len()), (4, 4, (0, 0), 4 * 4 * 4));
         }
 
         #[test]
